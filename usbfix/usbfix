@@ -16,7 +16,9 @@
 #   B) journald reporting dropped kernel messages >= MISSED_MIN times in the last minute (a kernel
 #      log storm of another kind): reset the PRODUCT device if there is exactly one, else log only.
 #   C) PRODUCT device present, it used to talk (>= 60 HELLO lines from hplayer2 in the previous
-#      10 min) and fell silent (0 in 90 s) — the Nowde case; skipped when no PRODUCT device exists.
+#      10 min) and fell silent (0 in 90 s) — the Nowde case; skipped when no PRODUCT device exists,
+#      and when hplayer2's HEARTBEAT says it heard the node within those 90 s (a node turned
+#      sender answers with its table, no HELLO: 2026-12-14).
 # At most one reset per COOLDOWN seconds (90: a re-stall right after a cure must not wait 5 min while
 # the Pi starves — W4 froze from Fri 18/09 17:06 to Sat 11:27 that way). Logs as `usbfix`.
 # Settings: /etc/default/usbfix may set PRODUCT, STORM_MIN, MISSED_MIN, COOLDOWN.
@@ -85,6 +87,16 @@ HPU=$(systemctl list-units --plain --no-legend --type=service 'hplayer2@*' 2>/de
 hello_now=$(timeout 15 journalctl -u 'hplayer2@*' --since -90s --no-pager -o cat 2>/dev/null | grep -c 'HELLO v')
 hello_prev=$(timeout 15 journalctl -u 'hplayer2@*' --since -11min --until -1min --no-pager -o cat 2>/dev/null | grep -c 'HELLO v')
 if [ "$hello_now" -eq 0 ] && [ "$hello_prev" -ge 60 ]; then
+  # No HELLO is not silence when the node turned sender: a master answers its host's probe with its
+  # table, never a HELLO (2026-12-14, bench-02: node B, slave for minutes then driving a show, was
+  # re-enumerated every 2 min for 10 min, 4 times mid-run). HPlayer2's HEARTBEAT line (one a minute)
+  # says how long ago it heard ANY frame from the node (`heard=0.4s`; `3m`, `-` past a minute):
+  # the node spoke within the window = alive. No such line, or an old `heard`, keeps the rule as it was.
+  spoke=$(timeout 15 journalctl -u 'hplayer2@*' --since -90s --no-pager -o short-unix 2>/dev/null \
+    | awk '/HEARTBEAT/ && match($0, /heard=[0-9.]+s /) { h = substr($0, RSTART + 6, RLENGTH - 8); t = $1 - h } END { if (t) printf "%d", t }')
+  if [ -n "$spoke" ] && [ $((now - spoke)) -lt 90 ]; then
+    exit 0
+  fi
   why="$PRODUCT node silent (0 HELLO in 90 s after $hello_prev in 10 min)"
   reset_dev "$dev"
 fi
