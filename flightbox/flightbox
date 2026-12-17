@@ -64,6 +64,9 @@ MAGIC = b'FBX1'
 ALIGN = 512                     # O_DIRECT alignment for SD/mmc/USB logical blocks
 MAX_PAYLOAD = int(os.environ.get('FLIGHTBOX_MAX_PAYLOAD', 8 * 1024 * 1024))
 DD_TIMEOUT = int(os.environ.get('FLIGHTBOX_DD_TIMEOUT', 10))   # seconds; a wedged card must not stall the caller
+DD_BS = 1024 * 1024             # one direct write per MiB. 512 B blocks (7.5) were one synchronous card
+                                # write each: 256 KB took 4 s on the 17/12 post-op bench, so a 1 MB+
+                                # journal record hit the timeout and disabled the ring (pi-tools#t-077)
 SCAN_CHUNK = 4 * 1024 * 1024
 
 RUN_DIR = os.environ.get('FLIGHTBOX_RUN_DIR', '/run')   # override for bench/dry-run testing off-Pi
@@ -397,9 +400,12 @@ def write_record(dev, segments, offset, seq, tag, payload):
     finally:
         os.close(fd)
     try:
-        cmd = ['nice', '-n', '10', 'timeout', str(DD_TIMEOUT), 'dd',
-               f'if={tmp}', f'of={dev}', 'bs=512', f'seek={offset // 512}',
-               'conv=notrunc', 'oflag=direct', 'status=none']
+        # seek in BYTES (offset is 512-aligned, which is all O_DIRECT asks of the position), whole MiB
+        # blocks; dd itself writes a short last block without O_DIRECT, then fsyncs it. The timeout
+        # grows by a second per MiB so a slow card is not taken for a wedged one.
+        cmd = ['nice', '-n', '10', 'timeout', str(DD_TIMEOUT + padded // MB), 'dd',
+               f'if={tmp}', f'of={dev}', f'bs={DD_BS}', f'seek={offset}',
+               'conv=notrunc', 'oflag=direct,seek_bytes', 'status=none']
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise FlightboxError(f'dd exit {r.returncode}: {r.stderr.strip()}')

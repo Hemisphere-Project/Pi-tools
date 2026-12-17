@@ -112,8 +112,11 @@ install without a reboot yet).
 
 ## Failure handling — self-disable, never stall
 
-Every `write` is wrapped in `timeout` (`FLIGHTBOX_DD_TIMEOUT`, default 10 s) so a wedged card
-cannot hang the caller. Exit codes a caller branches on:
+Every `write` is wrapped in `timeout` (`FLIGHTBOX_DD_TIMEOUT`, default 10 s, plus 1 s per MiB of
+record) so a wedged card cannot hang the caller. The record goes down in 1 MiB direct writes: the
+7.5 writer's 512 B ones were one synchronous card write each (256 KB = 4 s on the 17/12 bench), so
+any record over ~600 KB timed out and disabled the ring for the boot (pi-tools#t-077). Exit codes a
+caller branches on:
 
 - **0** — written.
 - **1** — a genuine I/O error (`dd` failed or timed out) — `/run/flightbox.disabled` is written and
