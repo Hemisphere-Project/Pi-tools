@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# sdhub-sim — fake card readers for `sdhub --sim DIR`: build them, plug them, put cards in, pull
+# them, and run the scenario suite. No root, no /dev: every device is a file under DIR, udev is a
+# text file per disk, a mount is a symlink to the partition's tree, burn-batch is a fake with the
+# real one's CLI and phase lines. sdhub's own state machine and lib-station.sh's capture run as is.
+#
+#   sdhub-sim init DIR [CAP]          fresh sim: kit (postop.conf, known-numbers), fixtures, image, fake burner
+#   sdhub-sim reader DIR <disk> <short-serial|-> <usb-port> [lun] [ID_SERIAL] [vendor] [model]
+#   sdhub-sim unplug DIR <disk>       the reader leaves the bus
+#   sdhub-sim insert DIR <disk> <fixture> [seconds per 256 KB]     a card goes in
+#   sdhub-sim remove DIR <disk>       the card is pulled
+#   sdhub-sim automount DIR <disk> <partno> <mountpoint>   something else mounts it
+#   sdhub-sim unmount DIR <mountpoint>
+#   sdhub-sim show DIR                slots + states
+#   sdhub-sim test DIR                the scenario suite (headless sdhub + a short TUI run), PASS/FAIL
+set -uo pipefail
+SELF_DIR=$(dirname "$(readlink -f "$0")")
+SDHUB=$SELF_DIR/sdhub
+die() { echo "sdhub-sim: $*" >&2; exit 2; }
+[ "$(id -u)" = 0 ] && die "never as root"
+CMD=${1:-}; DIR=${2:-}
+[ -n "$CMD" ] && [ -n "$DIR" ] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+mkdir -p "$DIR"; DIR=$(readlink -f "$DIR")
+shift 2
+
+# ── fixtures ─────────────────────────────────────────────────────────────────────────────────
+mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync noptb broken nogit]
+    local t=$1 host=$2 sn=$3 ver=$4; shift 4
+    local flags=" $* "
+    mkdir -p "$t"/{boot/wifi,root/etc,root/opt/Pi-tools,root/usr/local/bin,data/media,data/var/log}
+    printf 'hostrename@%s\nhplayer2@biennale\n' "$sn" > "$t/boot/starter.txt"
+    echo "$ver  --  sim card" > "$t/boot/VERSION"
+    printf 'hdmi_force_hotplug=1\nhdmi_group=2\nhdmi_mode=82\ndisable_overscan=1\n' > "$t/boot/config.txt"
+    echo "console=serial0 root=PARTUUID=1a1dab24-02 rootwait" > "$t/boot/cmdline.txt"
+    echo "[connection]" > "$t/boot/wifi/eth0-dhcp.nmconnection"
+    [[ $flags == *" sync "* ]] && echo "[connection]" > "$t/boot/wifi/wint-sync-AP.nmconnection"
+    echo "$host" > "$t/root/etc/hostname"
+    echo "pi-tools sim" > "$t/root/opt/Pi-tools/README"
+    echo "#!/bin/sh" > "$t/root/usr/local/bin/hello"
+    if [[ $flags != *" nogit "* ]]; then
+        mkdir -p "$t/root/opt/HPlayer2"
+        ( cd "$t/root/opt/HPlayer2" && git init -q && echo "v1" > player.conf \
+          && git -c user.name=sim -c user.email=sim@sim add -A && git -c user.name=sim -c user.email=sim@sim commit -qm "sim base" \
+          && echo "v1 + a field edit" > player.conf )
+    fi
+    head -c 300000 /dev/urandom > "$t/data/media/clip-a.mp4"
+    head -c 200000 /dev/urandom > "$t/data/media/clip-b.mov"
+    echo "blackbox line" > "$t/data/var/log/blackbox.log"
+    [[ $flags == *" noptb "* ]] || mkdir -p "$t/data/pt-backup-2026-09-28"
+    [[ $flags == *" broken "* ]] && rm -rf "$t/boot"
+    return 0
+}
+mkparts() {   # mkparts <fixture dir>: p1 raw bytes, p2/p3 real ext4 images built from the trees (no root)
+    local f=$1
+    head -c 1048576 /dev/urandom > "$f/p1.img"
+    if [ -d "$f/tree/root" ]; then mkfs.ext4 -q -F -E root_owner="$(id -u):$(id -g)" -d "$f/tree/root" "$f/p2.img" 8M >/dev/null 2>&1 || head -c 8388608 /dev/zero > "$f/p2.img"; fi
+    if [ -d "$f/tree/data" ]; then mkfs.ext4 -q -F -E root_owner="$(id -u):$(id -g)" -d "$f/tree/data" "$f/p3.img" 4M >/dev/null 2>&1 || head -c 4194304 /dev/zero > "$f/p3.img"; fi
+}
+mkfix() {     # mkfix <name> <hostname> <starter-name> <version> [sectors] [flags...]
+    local name=$1 host=$2 sn=$3 ver=$4 size=${5:-62333952}; shift 5 2>/dev/null || shift $#
+    local f=$DIR/fixtures/$name
+    rm -rf "$f"; mkdir -p "$f/tree"
+    mktrees "$f/tree" "$host" "$sn" "$ver" "$@"
+    mkparts "$f"
+    echo "$size" > "$f/size"
+}
+
+write_burner() {   # the fake burn-batch: same CLI, same phase lines, same CSV, on the sim's files
+    cat > "$DIR/bin/burn-batch" <<'EOF'
+#!/usr/bin/env bash
+# burn-batch (sim) — Pi-tools bench/burn-batch's CLI and output, on sdhub-sim's fake devices
+set -uo pipefail
+SIM=__SIM__
+P4=0
+while [ $# -gt 0 ]; do case "$1" in -y|--no-fsck|-n) ;; --flightbox) P4=1 ;; -j) shift ;; -*) ;; *) break ;; esac; shift; done
+IMG=$1; SER=${2:?serial}
+sz()  { cat "$SIM/sys/block/$1/size" 2>/dev/null || echo 0; }
+ser() { local s; s=$(sed -n 's/^ID_SERIAL_SHORT=//p' "$SIM/udev/$1" 2>/dev/null); [ -z "$s" ] && s=$(sed -n 's/^ID_SERIAL=//p' "$SIM/udev/$1" 2>/dev/null); echo "$s"; }
+add() { local f=$SIM/sys/block/$1/stat; ( flock 5; awk -v k="$2" -v n="$3" '{ $k += n; print }' "$f" > "$f.tmp" && mv -f "$f.tmp" "$f" ) 5>"$f.lock"; }
+hits=""; for f in "$SIM"/udev/*; do d=${f##*/}; [ "$(sz "$d")" -gt 0 ] && [ "$(ser "$d")" = "$SER" ] && hits+="$d "; done
+set -- $hits
+[ $# = 0 ] && { echo "  no card with serial '$SER' is present"; exit 1; }
+[ $# -gt 1 ] && { echo "  serial '$SER' matches several devices: $*"; exit 1; }
+d=$1; dev=$SIM/dev/$d; delay=$(cat "$SIM/sys/block/$d/delay" 2>/dev/null || echo 0.02)
+echo "$(date +%s.%N) start $SER $d" >> "$SIM/burns.log"
+echo "burn-batch"; echo "  image:  $IMG"; echo "  cards:  1, 3 at a time"; echo
+echo "== phase 2 — unmount"; echo "  the cards are ours"; echo
+echo "== phase 3 — burn (3 at a time)"
+n=$(( ($(stat -c %s "$IMG") + 262143) / 262144 )); res=ok
+: > "$dev.new"
+for ((i = 0; i < n; i++)); do
+    [ "$(sz "$d")" -gt 0 ] || { res=gone; break; }
+    dd if="$IMG" of="$dev.new" bs=256K skip=$i seek=$i count=1 conv=notrunc status=none; add "$d" 7 512; sleep "$delay"
+done
+[ "$res" = ok ] && mv -f "$dev.new" "$dev" || rm -f "$dev.new"
+cmpr=skipped
+if [ "$res" = ok ]; then
+    echo "  $SER: ok"; echo; echo "== phase 4 — verify, byte for byte (3 at a time)"
+    for ((i = 0; i < n; i++)); do
+        [ "$(sz "$d")" -gt 0 ] || { cmpr=gone; break; }
+        add "$d" 3 512; sleep "$delay"
+    done
+    [ "$cmpr" = skipped ] && { cmp -s "$dev" "$IMG" && cmpr=identical || cmpr="DIFFERS"; }
+else
+    echo "  $SER: the reader lost the card mid-run"
+fi
+p4=""
+if [ "$cmpr" = identical ]; then
+    # the card now holds the image: its partitions and their trees are the golden's
+    m=$SIM/media/$d.burn$(date +%s%N); mkdir -p "$m"; cp -a "$SIM/image/tree/." "$m/"
+    for i in 1 2 3; do cp -f "$SIM/image/p$i.img" "$SIM/dev/$d$i"; echo "$m/$(sed -n "${i}p" <<<$'boot\nroot\ndata')" > "$SIM/tree/$d$i"; done
+    if [ "$P4" = 1 ]; then echo; echo "== phase 5 — flightbox p4 at each card's tail"; echo "  $SER: p4 laid out (sim)"; p4="p4 ok"; fi
+fi
+echo; printf '  %-24s %-6s %-16s %s\n' SERIAL PORT BURN VERIFY
+printf '  %-24s %-6s %-16s %s\n' "$SER" sim "$res" "$cmpr${p4:+ · $p4}"
+echo "$(date -Is),$SER,sim,$res,$cmpr,$(basename "$IMG")" >> "${BURNBATCH_LOG:-$SIM/burn-batch.csv}"
+echo "$(date +%s.%N) end $SER $d $cmpr" >> "$SIM/burns.log"
+[ "$cmpr" = identical ] && { echo "  1/1 cards identical to the image — safe to remove"; exit 0; }
+echo "  1 of 1 cards did NOT verify"; exit 1
+EOF
+    sed -i "s|__SIM__|$DIR|" "$DIR/bin/burn-batch"
+    chmod +x "$DIR/bin/burn-batch"
+}
+
+cmd_init() {
+    local cap=${1:-2}
+    case "$DIR" in /|/home|/home/*/|"$HOME") die "refusing DIR=$DIR" ;; esac
+    [ -e "$DIR/.sdhub-sim" ] || [ -z "$(ls -A "$DIR" 2>/dev/null)" ] || die "$DIR is not empty and not a sim dir"
+    rm -rf "${DIR:?}"/*; mkdir -p "$DIR"/{kit,day,bin,image,fixtures,media,dev,tree,udev,sys/block}
+    touch "$DIR/.sdhub-sim" "$DIR/mounts"
+    # the image: a fresh 7.5 card (player-000), as the real one
+    mktrees "$DIR/image/tree" player-000 player-000 7.5
+    ( cd "$DIR/image" && mkdir -p f && mv tree f/tree && mkparts "$DIR/image/f" && mv f/tree tree && mv f/p*.img . && rmdir f )
+    cat "$DIR/image/p1.img" "$DIR/image/p2.img" "$DIR/image/p3.img" > "$DIR/image/RastaOS-sim.img"
+    write_burner
+    cat > "$DIR/kit/postop.conf" <<EOF
+# sim postop.conf (sdhub-sim init)
+DAY=$DIR/day
+IMG=$DIR/image/RastaOS-sim.img
+IMG_SHA=$(sha256sum "$DIR/image/RastaOS-sim.img" | cut -c1-64)
+BURN=$DIR/bin/burn-batch
+CAP=$cap
+KEEP="Kouagou01-64 S06-48-P Taupaki02 S05-55-L Tapuaki01"
+STORE=\$DAY/media-store
+MEDIA_RE='.*\.(mp4|mov|mkv|avi|m4v|webm|mpg|mpeg|ts|wav|mp3|aif|aiff|flac|m4a|ogg|opus|aac|png|jpe?g|tiff?|gif|webp|mxf|prores)$'
+EOF
+    cp "$SELF_DIR/known-numbers.txt" "$DIR/kit/known-numbers.txt" 2>/dev/null || printf 'W3 69 sim\nW4 70 sim\nW5 71 sim\n' > "$DIR/kit/known-numbers.txt"
+    # the laptop's own disk and a loop device: never slots
+    mkdir -p "$DIR/sys/block/nvme0n1" "$DIR/sys/block/loop0"
+    echo 0 > "$DIR/sys/block/nvme0n1/removable"; echo 7814037168 > "$DIR/sys/block/nvme0n1/size"
+    echo 0 > "$DIR/sys/block/loop0/removable"; echo 0 > "$DIR/sys/block/loop0/size"
+    printf 'ID_BUS=nvme\nID_SERIAL_SHORT=23433H801372\nID_PATH=pci-0000:a9:00.0-nvme-1\n' > "$DIR/udev/nvme0n1"
+    # fixtures: name hostname starter-name version [sectors] [flags]
+    mkfix w6            W6            W6            7.0
+    mkfix lcd6-04       LCD6-04       LCD6-04       7.0
+    mkfix kouagou02-57  kouagou02-57  kouagou02-57  7.0
+    mkfix w3            W3            W3            7.0
+    mkfix w4            W4            W4            7.0
+    mkfix w5            W5            W5            7.0
+    mkfix s05-55-l      S05-55-L      S05-55-L      7.0
+    mkfix fresh75       player-000    player-000    7.5
+    mkfix player-080    player-080    player-080    7.0
+    mkfix player-090    player-090    player-090    7.0
+    mkfix lea-s07-81-p  S07-81-P      S07-81-P      7.0
+    mkfix kxkm-33       kxkm-33       kxkm-33       7.0
+    mkfix kxkm-34       kxkm-34       kxkm-34       7.0
+    mkfix broken        B1            B1            7.0 62333952 broken
+    mkfix big           W9            W9            7.0 1171875000
+    echo "sim ready in $DIR (CAP $cap)"
+}
+
+cmd_reader() {   # reader <disk> <short|-> <port> [lun] [ID_SERIAL] [vendor] [model]
+    local d=$1 short=$2 port=$3 lun=${4:-0} ids=${5:-} ven=${6:-SanDisk} mod=${7:-SDDR-B531}
+    mkdir -p "$DIR/sys/block/$d"
+    echo 1 > "$DIR/sys/block/$d/removable"; echo 0 > "$DIR/sys/block/$d/size"
+    echo "0 0 0 0 0 0 0 0 0 0 0" > "$DIR/sys/block/$d/stat"; echo 0.02 > "$DIR/sys/block/$d/delay"
+    {
+        echo "ID_BUS=usb"; echo "ID_VENDOR=$ven"; echo "ID_MODEL=$mod"
+        [ "$short" != - ] && echo "ID_SERIAL_SHORT=$short"
+        echo "ID_SERIAL=${ids:-${ven}_${mod}_${short}-0:$lun}"
+        echo "ID_INSTANCE=0:$lun"
+        echo "ID_PATH=pci-0000:00:0d.0-usb-0:$port:1.0-scsi-0:0:0:$lun"
+    } > "$DIR/udev/$d"
+    : > "$DIR/dev/$d"
+}
+cmd_unplug() { rm -rf "${DIR:?}/sys/block/$1" "$DIR/udev/$1" "$DIR/dev/$1" "$DIR"/dev/"$1"[0-9]* "$DIR"/tree/"$1"[0-9]*; }
+cmd_insert() {   # insert <disk> <fixture> [delay]
+    local d=$1 fx=$DIR/fixtures/$2 delay=${3:-0.02} m i p part
+    [ -d "$fx" ] || die "no fixture $2"
+    [ -d "$DIR/sys/block/$d" ] || die "no reader $d"
+    m=$DIR/media/$d.$(date +%s%N); mkdir -p "$m"; cp -a "$fx/tree/." "$m/"
+    for i in 1 2 3; do
+        p=$fx/p$i.img; part=$d$i
+        [ -f "$p" ] || continue
+        cp -f "$p" "$DIR/dev/$part"
+        mkdir -p "$DIR/sys/block/$d/$part"; echo $(( $(stat -c %s "$p") / 512 )) > "$DIR/sys/block/$d/$part/size"
+        local sub; sub=$(sed -n "${i}p" <<<$'boot\nroot\ndata')
+        if [ -d "$m/$sub" ]; then echo "$m/$sub" > "$DIR/tree/$part"; else rm -f "$DIR/tree/$part"; fi
+    done
+    cat "$fx"/p[123].img > "$DIR/dev/$d" 2>/dev/null
+    echo "0 0 0 0 0 0 0 0 0 0 0" > "$DIR/sys/block/$d/stat"
+    echo "$delay" > "$DIR/sys/block/$d/delay"
+    cat "$fx/size" > "$DIR/sys/block/$d/size"        # last: the card is « in » from here
+}
+cmd_remove() {
+    echo 0 > "$DIR/sys/block/$1/size"
+    rm -rf "$DIR"/dev/"$1"[0-9]* "$DIR"/tree/"$1"[0-9]* "$DIR"/sys/block/"$1"/"$1"[0-9]*
+    : > "$DIR/dev/$1"
+}
+cmd_automount() { echo "$DIR/dev/$1$2 $3 vfat rw 0 0" >> "$DIR/mounts"; }
+cmd_unmount()   { awk -v m="$1" '$2 != m' "$DIR/mounts" > "$DIR/mounts.tmp" && mv "$DIR/mounts.tmp" "$DIR/mounts"; }
+cmd_show() {
+    local f
+    grep -v '^#' "$DIR/kit/slots.txt" 2>/dev/null
+    for f in "$DIR"/day/run/slot*.st; do [ -e "$f" ] && echo "${f##*/}: $(cut -d'|' -f1,2,3,10 "$f")"; done
+}
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# the suite
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+PASS=0; FAIL=0; FAILS=()
+ok()   { PASS=$((PASS + 1)); echo "  PASS  $*"; }
+bad()  { FAIL=$((FAIL + 1)); FAILS+=("$*"); echo "  FAIL  $*"; }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+R() { echo "$DIR/day/run"; }
+stage() { cut -d'|' -f1 "$(R)/slot$1.st" 2>/dev/null; }   # (quiet: a slot may have no line yet)
+field() { cut -d'|' -f"$2" "$(R)/slot$1.st" 2>/dev/null; }
+wait_for() {   # wait_for <timeout s> <description> <cmd…>
+    local t=$1 what=$2 i=0; shift 2
+    while [ $i -lt $((t * 4)) ]; do "$@" && return 0; sleep 0.25; i=$((i + 1)); done
+    echo "  …timeout ($t s) waiting for: $what"; return 1
+}
+is_stage() { [ "$(stage "$1")" = "$2" ]; }
+all_stage() { local w=$1 x; shift; for x; do is_stage "$x" "$w" || return 1; done; }
+has_msg()  { field "$1" 10 | grep -q -- "$2"; }
+answer()   { printf '%s\n' "$2" > "$(R)/answer-slot$1"; }
+main_start() { "$SDHUB" --sim "$DIR" --headless >> "$DIR/main.log" 2>&1 & MAIN_PID=$!; sleep 1.5; }
+main_stop()  { kill -TERM "$MAIN_PID" 2>/dev/null; wait "$MAIN_PID" 2>/dev/null; }
+max_concurrent() { sort -n "$DIR/burns.log" | awk '$2=="start"{c++; if (c>m) m=c} $2=="end"{c--} END{print m+0}'; }
+workers_of() { pgrep -fc -- "__worker $1 " 2>/dev/null || echo 0; }
+nslots() { local c; c=$(grep -c '^[0-9]' "$DIR/kit/slots.txt" 2>/dev/null); echo "${c:-0}"; }
+leaders() {   # leaders <slot>: worker processes of that slot that lead their own group (the watcher subshell does not)
+    local p c=0
+    for p in $(pgrep -f -- "__worke[r] $1 "); do [ "$(ps -o pgid= -p "$p" | tr -d ' ')" = "$p" ] && c=$((c + 1)); done
+    echo $c
+}
+reattached_once() { grep -q "slot $1: re-attached" "$(R)/sdhub-events.log" && [ "$(leaders "$1")" = 1 ]; }
+ledger_has() { grep -q -- "$1" "$DIR/day/ledger.csv" 2>/dev/null; }
+
+cmd_test() {
+    local t0 n
+    t0=$(date +%s)
+    cmd_init 2 >/dev/null
+    : > "$DIR/main.log"
+    cmd_reader sda 0705220000011158 3.4.1 0
+    cmd_reader sdb 0706220000012484 3.4.2 0
+    cmd_reader sdc - 2.1 0 Generic_STORAGE_DEVICE-0:0 Generic STORAGE_DEVICE
+    cmd_reader sdd MULTI0001 1.2 0 "" Generic Multi-Reader
+    cmd_reader sde MULTI0001 1.2 1 "" Generic Multi-Reader
+
+    echo "== learn: number the readers by inserting one card in each, in order sdb sda sdc sdd sde"
+    "$SDHUB" --sim "$DIR" learn --headless > "$DIR/learn.log" 2>&1 & local LP=$!
+    sleep 1.5
+    for x in sdb sda sdc sdd sde; do
+        n=$(nslots)
+        cmd_insert "$x" w6
+        wait_for 6 "learn sees $x" bash -c "c=\$(grep -c '^[0-9]' '$DIR/kit/slots.txt' 2>/dev/null); [ \"\${c:-0}\" -gt $n ]"
+        cmd_remove "$x"; sleep 0.8
+    done
+    cmd_insert sda w6; sleep 1.5; cmd_remove sda; sleep 0.8          # a reader already numbered: no new line
+    kill -TERM "$LP"; wait "$LP" 2>/dev/null
+    check "learn: 5 slots, no duplicate for a re-inserted reader" [ "$(grep -c '^[0-9]' "$DIR/kit/slots.txt")" = 5 ]
+    check "learn: slot 1 = sdb by its serial"             grep -qx '1 sn:0706220000012484 SanDisk SDDR-B531 port 3.4.2' "$DIR/kit/slots.txt"
+    check "learn: slot 2 = sda by its serial"             grep -qx '2 sn:0705220000011158 SanDisk SDDR-B531 port 3.4.1' "$DIR/kit/slots.txt"
+    check "learn: slot 3 = serial-less reader by its port" grep -qx '3 path:pci-0000:00:0d.0-usb-0:2.1:1.0-scsi-0:0:0:0 Generic STORAGE_DEVICE port 2.1' "$DIR/kit/slots.txt"
+    check "learn: slot 4 = multi-LUN reader, LUN 0"       grep -q '^4 sn:MULTI0001:0:0 ' "$DIR/kit/slots.txt"
+    check "learn: slot 5 = multi-LUN reader, LUN 1"       grep -q '^5 sn:MULTI0001:0:1 ' "$DIR/kit/slots.txt"
+    check "learn: said 'already slot 2'"                  grep -q 'sda is already slot 2' "$DIR/learn.log"
+
+    echo "== an unknown reader + sdhub start (autoburn OFF)"
+    cmd_reader sdf AA00000000015055 1 0 "" SMI "USB_DISK"
+    main_start
+    check "unknown reader appended as slot 6"            grep -q '^6 sn:AA00000000015055 ' "$DIR/kit/slots.txt"
+    check "unknown reader announced"                     grep -q 'NEW READER → SLOT 6' "$(R)/sdhub-events.log"
+    check "nvme0n1 / loop0 never a slot"                 bash -c "! grep -qE 'nvme|loop|23433H801372' '$DIR/kit/slots.txt'"
+    check "station claim locks held for the readers"     bash -c "! flock -n '$(R)/claim-0705220000011158.lock' true"
+
+    echo "== A: two cards at once, each with a number question"
+    cmd_insert sdb w6 0.03; cmd_insert sda lcd6-04 0.03
+    wait_for 20 "both questions queued" bash -c "[ -e '$(R)/slot1.ask' ] && [ -e '$(R)/slot2.ask' ]"
+    check "A: both questions queued together"            bash -c "[ -e '$(R)/slot1.ask' ] && [ -e '$(R)/slot2.ask' ]"
+    check "A: slot 2's question has default 4 (LCD6-04)" bash -c "cut -d'|' -f3 '$(R)/slot2.ask' | grep -qx 4"
+    check "A: slot 1's question has no default (W6)"     bash -c "[ -z \"\$(cut -d'|' -f3 '$(R)/slot1.ask')\" ]"
+    answer 1 68; answer 2 ""
+    wait_for 40 "slot 1 READ-DONE" is_stage 1 READ-DONE; wait_for 40 "slot 2 READ-DONE" is_stage 2 READ-DONE
+    check "A: slot 1 READ-DONE (autoburn off)"           is_stage 1 READ-DONE
+    check "A: slot 2 READ-DONE"                          is_stage 2 READ-DONE
+    check "A: W6 filed with nº 68 (asked)"               grep -q 'number: 68 (asked) → fresh name player-068' "$DIR/day/cards/W6/summary.txt"
+    check "A: LCD6-04 filed with nº 4 (Enter = guess)"   grep -q 'number: 4 (asked) → fresh name player-004' "$DIR/day/cards/LCD6-04/summary.txt"
+    check "A: capture files (p1/p2 zst, data, git patch, media list)" bash -c "cd '$DIR/day/cards/W6' && [ -s p1-boot.img.zst ] && [ -s p2-rootfs.img.zst ] && [ -s data-nomedia.tgz ] && [ -s git-HPlayer2.txt ] && [ -d patches-HPlayer2 ] && [ \$(grep -c media/ media-list.txt) = 2 ] && [ -s root-stat.txt ]"
+    check "A: media listed, never copied"                bash -c "! tar -tzf '$DIR/day/cards/W6/data-nomedia.tgz' | grep -qE '\\.(mp4|mov)$' && ! find '$DIR/day/cards/W6' -name '*.mp4' | grep -q ."
+    check "A: fsck ran on the real ext4 image"           grep -q 'Filesystem state: clean' "$DIR/day/cards/W6/summary.txt"
+    check "A: card set read-only during the read"        grep -q "setro $DIR/dev/sdb" "$DIR/blockdev.log"
+    check "A: board line written (state-slot1)"          grep -q '^S1|READ-DONE|W6|' "$(R)/state-slot1"
+    check "A: nothing burned"                            bash -c "[ ! -s '$DIR/burns.log' ]"
+
+    echo "== B: a card pulled mid-capture"
+    cmd_insert sdc kouagou02-57 0.4
+    wait_for 30 "slot 3 reading the rootfs image" has_msg 3 'rootfs image'
+    check "B: number deduced from the name (57) during the capture" bash -c "[ \"\$(cut -d'|' -f3 '$(R)/slot3.st')\" = 57 ]"
+    cmd_remove sdc
+    wait_for 10 "slot 3 ABORTED" is_stage 3 ABORTED
+    check "B: slot 3 ABORTED"                            is_stage 3 ABORTED
+    check "B: says pulled during CAPTURE"                has_msg 3 'card pulled during CAPTURE'
+    check "B: partial read kept aside in cards/_aborted" bash -c "ls -d '$DIR'/day/cards/_aborted/kouagou02-57-slot3-* >/dev/null 2>&1 && grep -q INCOMPLETE '$DIR'/day/cards/_aborted/kouagou02-57-slot3-*/ABORTED.txt"
+    check "B: not filed, no ledger row, 57 not taken"    bash -c "[ ! -e '$DIR/day/cards/kouagou02-57' ] && ! grep -q kouagou02-57 '$DIR/day/ledger.csv' 2>/dev/null && ! grep -qx 57 '$(R)/numbers.txt'"
+    check "B: slots 1 and 2 untouched (still READ-DONE)" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot1.st')\" = READ-DONE ] && [ \"\$(cut -d'|' -f1 '$(R)/slot2.st')\" = READ-DONE ]"
+    check "B: its worker is gone (no stray dd)"          bash -c "[ \$(pgrep -fc -- '__worke[r] 3 ') = 0 ]"
+    check "B: mounts released"                           bash -c "! grep -q 'mnt-slot3' '$DIR/mounts'"
+
+    echo "== C: pull the read cards"
+    cmd_remove sdb; cmd_remove sda
+    wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY; wait_for 10 "slot 2 EMPTY" is_stage 2 EMPTY
+    check "C: slots 1+2 back to EMPTY"                   bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot1.st')\" = EMPTY ] && [ \"\$(cut -d'|' -f1 '$(R)/slot2.st')\" = EMPTY ]"
+    check "C: one ledger row each, not-burned"           bash -c "[ \$(grep -c ',S1,.*,W6,68,player-068,.*,not-burned,' '$DIR/day/ledger.csv') = 1 ] && [ \$(grep -c ',LCD6-04,4,player-004,.*,not-burned,' '$DIR/day/ledger.csv') = 1 ]"
+    check "C: slot 3 still shows ABORTED (empty reader)" is_stage 3 ABORTED
+
+    echo "== D: autoburn ON, three cards, CAP 2"
+    touch "$(R)/autoburn"
+    cmd_insert sdb w3 0.05; cmd_insert sda w4 0.05; cmd_insert sdf w5 0.05
+    for n in 1 2 6; do wait_for 120 "slot $n DONE" is_stage $n DONE; done
+    check "D: three DONE"                                all_stage DONE 1 2 6
+    check "D: never more than CAP=2 burns at once"       [ "$(max_concurrent)" -le 2 ]
+    check "D: two burns did overlap (slots really parallel)" [ "$(max_concurrent)" = 2 ]
+    check "D: the third waited for a burn token"         bash -c "grep -l 'WAIT-BURN all 2 burn slots busy' '$(R)'/slot1.log '$(R)'/slot2.log '$(R)'/slot6.log >/dev/null"
+    check "D: ledger verified+p4 + names (69, 70, 71)"   bash -c "for x in W3,69,player-069 W4,70,player-070 W5,71,player-071; do grep -q \",\$x,.*,verified+p4 \${x##*,},\" '$DIR/day/ledger.csv' || exit 1; done"
+    check "D: the card's starter stamped hostrename@player-069" bash -c "grep -qx 'hostrename@player-069' \"\$(cat '$DIR/tree/sdb1')/starter.txt\""
+    check "D: event 'slot 1: player-069 DONE — unplug'"  grep -q 'slot 1: player-069 DONE — unplug' "$(R)/sdhub-events.log"
+    check "D: burn-batch.csv logged in DAY"              bash -c "[ \$(grep -c identical '$DIR/day/burn-batch.csv') -ge 3 ]"
+    check "D: card set back read-write before the burn"  grep -q "setrw $DIR/dev/sdb" "$DIR/blockdev.log"
+    check "D: slot 3's ABORTED untouched meanwhile"      is_stage 3 ABORTED
+    cmd_remove sdb; cmd_remove sda; cmd_remove sdf
+    wait_for 10 "slots empty" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot6.st')\" = EMPTY ]"
+
+    echo "== E: HOLD (KEEP list) → keep"
+    cmd_insert sdb s05-55-l
+    wait_for 30 "slot 1 HOLD" is_stage 1 HOLD
+    check "E: HOLD asked with the KEEP reason"           bash -c "grep -q 'KEEP list' '$(R)/slot1.st' && grep -q '|hold|' '$(R)/slot1.ask'"
+    answer 1 k
+    wait_for 10 "slot 1 KEPT" is_stage 1 KEPT
+    check "E: KEPT, ledger 'kept', number 55 from the name" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot1.st')\" = KEPT ] && grep -q ',S05-55-L,55,player-055,.*,HOLD,.*,kept,' '$DIR/day/ledger.csv'"
+    cmd_remove sdb
+
+    echo "== F: a 600 GB « card »"
+    cmd_insert sda big
+    wait_for 10 "slot 2 REFUSED" is_stage 2 REFUSED
+    check "F: refused, > 256 GB, nothing read"           bash -c "grep -q '> 256 GB' '$(R)/slot2.st' && [ ! -e '$DIR/day/cards/W9' ]"
+    cmd_remove sda
+    wait_for 10 "slot 2 EMPTY" is_stage 2 EMPTY
+    check "F: after the pull: EMPTY"                     is_stage 2 EMPTY
+
+    echo "== G: a card mounted elsewhere / automounted by the desktop; a number already used"
+    cmd_insert sda w6; cmd_automount sda 1 /mnt/elsewhere
+    wait_for 10 "slot 2 REFUSED" is_stage 2 REFUSED
+    check "G: mounted at /mnt/elsewhere → REFUSED, not unmounted" bash -c "grep -q 'mounted at /mnt/elsewhere' '$(R)/slot2.st' && grep -q ' /mnt/elsewhere ' '$DIR/mounts'"
+    cmd_remove sda; cmd_unmount /mnt/elsewhere
+    cmd_insert sdb w6; cmd_automount sdb 3 /media/mgr/data
+    wait_for 20 "slot 1 number question" test -e "$(R)/slot1.ask"
+    answer 1 68
+    wait_for 30 "slot 1 dup question" bash -c "grep -q '|dupnum|' '$(R)/slot1.ask' 2>/dev/null"
+    check "G: 68 already used by W6 → asked"             bash -c "grep -q 'already used today by W6' '$(R)/slot1.ask'"
+    answer 1 y
+    wait_for 60 "slot 1 DONE" is_stage 1 DONE
+    check "G: desktop automount released, card burned"   bash -c "! grep -q ' /media/mgr/data ' '$DIR/mounts' && [ \"\$(cut -d'|' -f1 '$(R)/slot1.st')\" = DONE ]"
+    check "G: filed as W6~2, kept 68"                    grep -q 'number: 68 (asked)' "$DIR/day/cards/W6~2/summary.txt"
+    cmd_remove sdb
+
+    echo "== H: a card pulled mid-burn"
+    cmd_insert sda kouagou02-57 0.15
+    wait_for 60 "slot 2 BURN" is_stage 2 BURN
+    sleep 1; cmd_remove sda
+    wait_for 10 "slot 2 ABORTED" is_stage 2 ABORTED
+    check "H: ABORTED, says the card is not good"        has_msg 2 'NOT a good card'
+    check "H: ledger burn = card-gone-burn"              grep -q ',kouagou02-57,57,player-057,.*,card-gone-burn,' "$DIR/day/ledger.csv"
+    check "H: burn token released"                       bash -c "for i in 1 2; do flock -n '$(R)/burn-slot-\$i.lock' true || exit 1; done"
+    check "H: the fake burner was killed with the slot"  bash -c "! pgrep -f '$DIR/bin/burn-batc[h]' >/dev/null"
+
+    echo "== I: a multi-LUN reader: two cards, one serial (burn-batch can only take one)"
+    cmd_insert sdd player-080; cmd_insert sde lea-s07-81-p
+    wait_for 40 "slot 4 WAIT-BURN on the shared serial" bash -c "grep -qs 'MULTI0001 also answers' '$(R)/slot4.st' '$(R)/slot5.st'"
+    check "I: both captured, distinct slots 4/5"         bash -c "[ -d '$DIR/day/cards/player-080' ] && [ -d '$DIR/day/cards/S07-81-P' ]"
+    check "I: the burn waits: serial shared"             bash -c "grep -qs 'MULTI0001 also answers' '$(R)/slot4.st' '$(R)/slot5.st'"
+    cmd_remove sde
+    wait_for 10 "slot 5 ABORTED" is_stage 5 ABORTED
+    wait_for 60 "slot 4 DONE" is_stage 4 DONE
+    check "I: pulled while waiting → ABORTED, read filed" bash -c "grep -q ',S07-81-P,81,player-081,.*,card-gone-wait-burn,' '$DIR/day/ledger.csv'"
+    check "I: the other LUN then burns → DONE"           is_stage 4 DONE
+    cmd_remove sdd
+
+    echo "== J: autoburn OFF: a READ card burned on 'b N'; a fresh 7.5 card HOLD → [b]"
+    rm -f "$(R)/autoburn"
+    cmd_insert sdb player-090
+    wait_for 40 "slot 1 READ-DONE" is_stage 1 READ-DONE
+    echo burn > "$(R)/cmd-slot1"
+    wait_for 60 "slot 1 DONE" is_stage 1 DONE
+    check "J: READ → burn go → DONE player-090"          bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot1.st')\" = DONE ] && grep -q ',player-090,90,player-090,.*,verified+p4 player-090,' '$DIR/day/ledger.csv'"
+    cmd_insert sdf fresh75
+    wait_for 20 "slot 6 number question" test -e "$(R)/slot6.ask"
+    answer 6 75
+    wait_for 30 "slot 6 HOLD" is_stage 6 HOLD
+    check "J: fresh 7.5 card held"                       has_msg 6 'already a fresh 7.5 card'
+    answer 6 b
+    wait_for 60 "slot 6 DONE" is_stage 6 DONE
+    check "J: [b] at HOLD burns even with autoburn off"  bash -c "grep -q ',player-000,75,player-075,.*,verified+p4 player-075,' '$DIR/day/ledger.csv'"
+    cmd_remove sdb; cmd_remove sdf
+    wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
+
+    echo "== K: a reader owned by a station tab"
+    main_stop
+    flock -o "$(R)/claim-0705220000011158.lock" sleep 60 & local FP=$!
+    echo T9 > "$(R)/claim-0705220000011158.tab"
+    sleep 0.5; main_start
+    local before; before=$(stage 2)
+    cmd_insert sda kxkm-33
+    sleep 5
+    check "K: no worker on the station tab's reader"     bash -c "[ \$(pgrep -fc -- '__worke[r] 2 ') = 0 ] && [ \"\$(cut -d'|' -f1 '$(R)/slot2.st')\" = '$before' ]"
+    kill "$FP" 2>/dev/null; wait "$FP" 2>/dev/null
+    wait_for 15 "slot 2 starts once the tab lets go" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot2.st')\" != '$before' ]"
+    check "K: …then sdhub takes it"                      [ "$(leaders 2)" = 1 ]
+    wait_for 40 "slot 2 READ-DONE" is_stage 2 READ-DONE
+    check "K: read with its number from the name (33)"  grep -q 'number: 33 (name)' "$DIR/day/cards/kxkm-33/summary.txt"
+    cmd_remove sda; sleep 2.5
+
+    echo "== L: sdhub detached mid-burn, then re-attached"
+    touch "$(R)/autoburn"
+    cmd_insert sdb kxkm-34 0.12
+    wait_for 60 "slot 1 BURN" is_stage 1 BURN
+    check "L: a worker is its own process group (pid = pgid)" bash -c "read p g < '$(R)/slot1.pid' && [ \"\$p\" = \"\$g\" ]"
+    main_stop
+    sleep 1
+    check "L: the worker carries on without sdhub"       [ "$(leaders 1)" = 1 ]
+    main_start
+    sleep 2
+    check "L: re-attached, not doubled"                  reattached_once 1
+    wait_for 90 "slot 1 DONE" is_stage 1 DONE
+    check "L: the burn finished → DONE"                  is_stage 1 DONE
+    cmd_remove sdb
+    wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
+    main_stop
+
+    echo "== M: the screen (a pty, 100x30): render, a typed answer, Ctrl-C with a busy slot → [k]"
+    rm -f "$(R)/autoburn"
+    cmd_insert sdf w6 0.3
+    { sleep 4; pkill -WINCH -f "sdhub --sim $DIR\$"; sleep 1.2; printf '?\r'; sleep 1; printf '6:91\r'; sleep 3; printf '\003'; sleep 1.5; printf 'k\r'; sleep 3; } \
+        | timeout 25 script -qfec "stty rows 30 cols 100; '$SDHUB' --sim '$DIR'" "$DIR/tui.txt" >/dev/null 2>&1
+    check "M: table drawn"                               grep -q 'slot stage      card' "$DIR/tui.txt"
+    check "M: a resize (SIGWINCH) clears and redraws"    [ "$(grep -a -o $'\e\\[2J' "$DIR/tui.txt" | wc -l)" -ge 2 ]
+    check "M: slot rows (3 = ABORTED, 4 = empty reader label)" bash -c "grep -a -q 'ABORTED' '$DIR/tui.txt' && grep -a -q 'EMPTY      Generic Multi-Reader port 1.2' '$DIR/tui.txt'"
+    check "M: question on the prompt line"               grep -a -q 'slot 6 (card W6): number written on the card' "$DIR/tui.txt"
+    check "M: Ctrl-C asked before killing a busy slot"   grep -a -q 'QUIT? busy: slot 6 · k = kill them and quit' "$DIR/tui.txt"
+    check "M: no shell error on screen"                  bash -c "! grep -a -qiE 'unbound variable|syntax error|command not found|bad substitution|integer expression expected' '$DIR/tui.txt'"
+    check "M: [k] killed slot 6 → ABORTED (stopped)"     bash -c "grep -q 'stopped (quit)' '$(R)/slot6.st' && [ \$(pgrep -fc -- '__worke[r] 6 ') = 0 ]"
+    check "M: the typed answer reached slot 6"           grep -qx 91 "$(R)/answer-slot6"
+    cmd_remove sdf
+
+    echo "== whole run"
+    check "no shell error in any slot log or main log"   bash -c "! grep -a -iE 'unbound variable|syntax error|command not found|bad substitution|integer expression expected' '$(R)'/slot*.log '$DIR/main.log'"
+    check "every write went to sim files (blockdev log names only the sim)" bash -c "! grep -v \" $DIR/dev/\" '$DIR/blockdev.log' | grep -q ."
+    pkill -f -- "--sim $DIR" 2>/dev/null
+    echo
+    echo "$PASS passed, $FAIL failed — $(( $(date +%s) - t0 )) s"
+    [ "$FAIL" = 0 ] || { printf '   failed: %s\n' "${FAILS[@]}"; return 1; }
+}
+
+case "$CMD" in
+    init)      cmd_init "$@" ;;
+    reader)    cmd_reader "$@" ;;
+    unplug)    cmd_unplug "$@" ;;
+    insert)    cmd_insert "$@" ;;
+    remove)    cmd_remove "$@" ;;
+    automount) cmd_automount "$@" ;;
+    unmount)   cmd_unmount "$@" ;;
+    show)      cmd_show ;;
+    test)      cmd_test ;;
+    *)         die "unknown command $CMD" ;;
+esac

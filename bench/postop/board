@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# board — the day at a glance, no root:  watch -c -t -n 2 ~/postop/kit/board
+. "$(dirname "$(readlink -f "$0")")/postop.conf"
+RUN=$DAY/run; L=$DAY/ledger.csv; now=$(date +%s)
+G=$'\033[1;32m'; Y=$'\033[1;33m'; R=$'\033[1;31m'; B=$'\033[1;36m'; N=$'\033[0m'
+echo "${B}Biennale post-op · $(date '+%H:%M:%S') · image $(basename "$IMG") · burns ≤ $CAP at once${N}"
+echo
+printf '%-4s %-8s %-11s %-22s %6s  %s\n' TAB READER STATE CARD SINCE NOTE
+for f in "$RUN"/state-*; do
+    [ -e "$f" ] || continue
+    IFS='|' read -r tab st lab since msg < "$f"
+    s=${f##*state-}; age=$(( now - since ))
+    case "$st" in HOLD*|ASK*|PULL) c=$Y ;; BURN*|WAIT*) c=$B ;; READ*|IMAG*) c=$N ;; *) c=$N ;; esac
+    case "$msg" in *FAILED*|*NOT-SET*|*gone*) c=$R ;; esac
+    printf '%s%-4s %-8s %-11s %-22s %3dm%02ds  %s%s\n' "$c" "$tab" "…${s: -6}" "$st" "${lab:0:22}" $((age/60)) $((age%60)) "${msg:0:70}" "$N"
+done | sort
+echo
+if [ -s "$L" ]; then
+    n=$(( $(wc -l < "$L") - 1 ))
+    ok=$(grep -c ',verified' "$L"); kept=$(grep -c ',kept,' "$L"); bad=$(grep -c -E ',(FAILED|card-gone)' "$L")
+    hold=$(awk -F, 'NR>1 && $0 ~ /,HOLD,/' "$L" | wc -l)
+    echo "${G}cards done: $n${N} · burned+verified $ok · kept $kept · failed $bad · held at read $hold"
+    echo "media store: $(ls "$STORE" | grep -c -v '^\.') files, $(du -sh "$STORE" 2>/dev/null | cut -f1) · disk free $(df -h --output=avail "$DAY" | tail -1 | tr -d ' ')"
+    echo; echo "last 8:"
+    tail -n +2 "$L" | tail -n 8 | awk -F, '{printf "  %s %-4s %-20s nº%-4s %-11s %-8s %s\n", substr($1,12,5), $2, substr($4,1,20), $5, $6, $(NF-4), $(NF-2)}'
+fi

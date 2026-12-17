@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# station — ONE card reader, ONE terminal tab: the whole post-op path of a returned Biennale card.
+#   1. read it, read-only (post-op checklist §A, extended): fsck -n, superblocks, /boot, /data
+#      without media, media into a content-addressed store (each distinct file once), the rootfs
+#      tree that matters (etc, opt, usr/local/bin, root, var/log), git state + full diff of every
+#      checkout under /opt (the uncommitted changes), kernel I/O errors seen during the read
+#   2. decide: OK → burn · HOLD (I/O errors, a partition that won't mount, rollback suspect,
+#      no media on a sync player, a §B bench player, an already-fresh 7.5 card) → the tab asks
+#   3. burn RastaOS-7.5 + verify byte for byte + flightbox p4 (Pi-tools burn-batch), at most
+#      CAP burns at once across all tabs
+#   4. bell + PULL banner; pull the card, put it back in ITS Pi; the next card is read.
+#
+#   sudo ~/postop/kit/station            # claims the next reader a card goes into
+#   sudo ~/postop/kit/station <serial>   # or that reader (burn-batch -l lists the serials)
+#
+# Output: $DAY/cards/<name>/ (summary.txt first), $DAY/ledger.csv, $DAY/media-store/.
+# It never writes a card before its read is on disk, and never writes one it HOLDs unless asked.
+set -uo pipefail
+KIT=$(dirname "$(readlink -f "$0")")
+. "$KIT/postop.conf"
+[ "$(id -u)" = 0 ] || { echo "needs root, one prompt for the whole tab: sudo $0 $*"; exit 1; }
+INVOKER=${SUDO_USER:-mgr}
+umask 022
+RUN=$DAY/run
+mkdir -p "$RUN" "$DAY/cards" "$STORE/.tmp" "$DAY/images"
+chown "$INVOKER": "$DAY" "$RUN" "$DAY/cards" "$STORE" "$STORE/.tmp" "$DAY/images" 2>/dev/null
+
+R=$'\033[1;31m'; G=$'\033[1;32m'; Y=$'\033[1;33m'; B=$'\033[1;36m'; N=$'\033[0m'
+LEDGER=$DAY/ledger.csv
+LEDGER_HEAD="ts,tab,reader,name,number,new_name,hostname,starter_name,version,role,hplayer2,hp_edits,pt_backup,diag,trail_last,p2_state,p2_fsck,p3_state,p3_fsck,p3_mounts,io_errors,media_files,media_new,media_set,verdict,reason,burn,read_s,total_s"
+
+# ── readers ─────────────────────────────────────────────────────────────────────────────────
+udev_prop() { udevadm info --query=property --name="/dev/$1" 2>/dev/null | sed -n "s/^$2=//p" | head -1; }
+serial_of() { local s; s=$(udev_prop "$1" ID_SERIAL_SHORT); [ -z "$s" ] && s=$(udev_prop "$1" ID_SERIAL); echo "$s"; }
+size_of()   { cat "/sys/block/$1/size" 2>/dev/null || echo 0; }
+readers()   {   # "<disk> <serial>" per removable reader, present now
+    local d
+    for d in $(ls /sys/block | grep -E '^(sd|mmcblk)[a-z0-9]*$'); do
+        [ "$(cat "/sys/block/$d/removable" 2>/dev/null)" = 1 ] || [[ $d == mmcblk* ]] || continue
+        if [[ $d == mmcblk* ]]; then echo "$d internal-$d"; else echo "$d $(serial_of "$d")"; fi
+    done
+}
+dev_of() { local d s; while read -r d s; do [ "$s" = "$1" ] && { echo "$d"; return 0; }; done < <(readers); return 1; }
+
+TAB=""; SERIAL=""; LABEL="-"; NUM=""; NUM_SRC=""; NEWNAME=player-000; NAME_RES=""
+set_state() { [ -n "$SERIAL" ] && printf '%s|%s|%s|%s|%s\n' "$TAB" "$1" "$LABEL" "$(date +%s)" "${2:-}" > "$RUN/state-$SERIAL"; }
+title()     { printf '\033]0;%s\007' "$*"; }
+banner()    { echo; echo "$1════════════════════════════════════════════════════════════════${N}"; echo "$1  $2${N}"; echo "$1════════════════════════════════════════════════════════════════${N}"; }
+
+claim() {   # hold the reader's lock (fd 9) for the life of this tab
+    exec 9>"$RUN/claim-$1.lock"
+    flock -n 9 || { exec 9>&-; return 1; }
+    SERIAL=$1
+    TAB=$(cat "$RUN/claim-$1.tab" 2>/dev/null)
+    if [ -z "$TAB" ]; then
+        TAB=T$(( $(ls "$RUN"/claim-*.tab 2>/dev/null | wc -l) + 1 ))
+        echo "$TAB" > "$RUN/claim-$1.tab"
+    fi
+    return 0
+}
+
+if [ -n "${1:-}" ]; then
+    claim "$1" || { echo "reader $1 is already claimed by another tab"; exit 1; }
+else
+    echo "${B}Put a card in the reader this tab should own (or it takes one that holds a card already).${N}"
+    while [ -z "$SERIAL" ]; do
+        while read -r d s; do
+            [ -n "$s" ] || continue
+            [ "$(size_of "$d")" -gt 0 ] || continue
+            claim "$s" && break
+        done < <(readers)
+        [ -z "$SERIAL" ] && sleep 1
+    done
+fi
+title "$TAB · reader …${SERIAL: -6}"
+echo "${G}$TAB owns reader $SERIAL — stick a « $TAB » label on it.${N}"
+trap 'rm -f "$RUN/state-$SERIAL"; umount -q "$RUN/mnt-$SERIAL"/{boot,root,data} 2>/dev/null' EXIT
+
+ask() {   # ask <prompt> -> REPLY, typed in this tab OR relayed by Claude in $RUN/answer-<serial>
+    local a; rm -f "$RUN/answer-$SERIAL"; printf '%s' "$1"
+    while :; do
+        if read -r -t 3 a; then REPLY=$a; return 0; fi
+        if [ -s "$RUN/answer-$SERIAL" ]; then
+            REPLY=$(head -1 "$RUN/answer-$SERIAL" | tr -cd 'a-z0-9-'); rm -f "$RUN/answer-$SERIAL"
+            echo "$REPLY   (relayed by Claude)"; return 0
+        fi
+    done
+}
+
+is_keep() {  # is_keep <name>... : one of them is on the §B KEEP list
+    local k n
+    for n in "$@"; do for k in $KEEP; do [ -n "$n" ] && [ "${n,,}" = "${k,,}" ] && return 0; done; done
+    return 1
+}
+
+# ── the card's number (Thomas 17/12: every card is marked with one — keep it) ─────────────────
+# The fresh 7.5 card is named player-NNN (the image's generic starter says hostrename@player-000;
+# the bake recipe leaves that line for the burn script to rewrite per card).
+guess_number() {   # guess_number <name> -> digits; exit 0 = sure, 1 = a guess to confirm / none
+    local n=$1 g
+    # known-numbers.txt: "<name> <number> [source]" — names that do not carry their number (W3, Taupaki02…)
+    g=$(awk -v n="${n,,}" 'tolower($1)==n && $2 ~ /^[0-9]+$/ {print $2; exit}' "$KIT/known-numbers.txt" 2>/dev/null)
+    [ -n "$g" ] && { echo "$g"; GUESS_SRC=table; return 0; }
+    GUESS_SRC=name
+    if [[ $n =~ ^[Ss][0-9]+-([0-9]+)-[LlPp]$ ]]; then echo "${BASH_REMATCH[1]}"; return 0; fi   # LEA S06-48-P
+    if [[ $n =~ ^player-([0-9]{3})$ ]] && [ "${BASH_REMATCH[1]}" != 000 ]; then echo "${BASH_REMATCH[1]}"; return 0; fi
+    if [[ $n =~ -([0-9]+)([Pp][Ii])?$ ]]; then                                                # kouagou02-57, LCD6-KARIKIS-35PI
+        g=${BASH_REMATCH[1]}; echo "$g"
+        [[ $g == 0* ]] && return 1      # -02, -04: a position as often as a number — ask
+        return 0
+    fi
+    return 1
+}
+ask_number() {   # sets NUM (no padding) / NUM_SRC; asks in the tab when the name does not say it
+    local g a; NUM=""; NUM_SRC=""
+    if g=$(guess_number "$LABEL"); then NUM=$((10#$g)); NUM_SRC=$(awk -v n="${LABEL,,}" 'tolower($1)==n {print "table"; exit}' "$KIT/known-numbers.txt" 2>/dev/null); NUM_SRC=${NUM_SRC:-name}
+    else
+        [ -n "$g" ] && g=$((10#$g))
+        set_state ASK-NUMBER "$LABEL — type the number written on the card (tab $TAB)"
+        title "$TAB · NUMBER?"
+        banner "$Y" "$TAB  $LABEL — which number is written on this card?"
+        while :; do
+            printf '\a'
+            ask "  number on the card${g:+ [Enter = $g]} (- = none): "; a=${REPLY:-$g}
+            [ "$a" = - ] && { NUM_SRC=none; break; }
+            [[ $a =~ ^[0-9]{1,3}$ ]] && { NUM=$((10#$a)); NUM_SRC=asked; break; }
+        done
+    fi
+    if [ -n "$NUM" ] && grep -qx "$NUM" "$RUN/numbers.txt" 2>/dev/null; then
+        banner "$Y" "$TAB  number $NUM is already used today by: $(grep -l "^$NUM\$" "$RUN"/num-* 2>/dev/null | sed 's|.*/num-||' | tr '\n' ' ')"
+        ask "  keep $NUM anyway [y] or type the right number: "; a=$REPLY
+        [[ $a =~ ^[0-9]{1,3}$ ]] && { NUM=$((10#$a)); NUM_SRC=asked; }
+    fi
+    [ -n "$NUM" ] && { echo "$NUM" >> "$RUN/numbers.txt"; NEWNAME=player-$(printf %03d "$NUM"); } || NEWNAME=player-000
+    set_state READING "→ $NEWNAME"
+}
+stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@$NEWNAME on p1
+    local d D P mp=$RUN/mnt-$SERIAL/boot
+    [ "$NEWNAME" = player-000 ] && { NAME_RES=generic; return 0; }
+    udevadm settle; sleep 1
+    d=$(dev_of "$SERIAL") || { NAME_RES=card-gone; return 1; }
+    D=/dev/$d; P=$D; [[ $d =~ [0-9]$ ]] && P=${D}p
+    blockdev --rereadpt "$D" 2>/dev/null; udevadm settle
+    mount -t vfat "${P}1" "$mp" || { NAME_RES=mount-failed; return 1; }
+    if grep -q '^hostrename@player-000' "$mp/starter.txt"; then
+        sed -i "s/^hostrename@player-000/hostrename@$NEWNAME/" "$mp/starter.txt"
+    fi
+    grep -q "^hostrename@$NEWNAME" "$mp/starter.txt" && NAME_RES=$NEWNAME || NAME_RES=NAME-NOT-SET
+    sync; umount "$mp"
+    [ "$NAME_RES" = "$NEWNAME" ]
+}
+
+# ── §A, extended ────────────────────────────────────────────────────────────────────────────
+read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fields
+    local d=$1 D=/dev/$1 P=/dev/$1 M=$RUN/mnt-$SERIAL W=$RUN/work-$SERIAL p mp g rd n b=n r=n dd=n
+    [[ $d =~ [0-9]$ ]] && P=${D}p
+    local kstart; kstart=$(date '+%Y-%m-%d %H:%M:%S')
+    rm -rf "$W"; mkdir -p "$W" "$M"/{boot,root,data}
+    while read -r mp; do [ -n "$mp" ] && umount "$mp"; done < <(lsblk -ln -o MOUNTPOINT "$D" 2>/dev/null)
+    blockdev --setro "$D"; for p in "$P"[0-9]*; do [ -b "$p" ] && blockdev --setro "$p"; done
+    { date -Is; echo "reader $SERIAL ($TAB) on $D"; lsblk -b -o NAME,SIZE,FSTYPE,LABEL,UUID,PARTUUID "$D"; sfdisk -d "$D"; } > "$W/card.txt" 2>&1
+
+    # fsck BEFORE any mount: e2fsck -n refuses a mounted filesystem
+    for p in 2 3; do
+        [ -b "${P}$p" ] || continue
+        dumpe2fs -h "${P}$p" > "$W/sb-p$p.txt" 2>&1
+        e2fsck -fn "${P}$p" > "$W/fsck-p$p.txt" 2>&1; echo "e2fsck-exit=$?" >> "$W/fsck-p$p.txt"
+    done
+    [ -b "${P}1" ] && mount -o ro "${P}1" "$M/boot" && b=y
+    [ -b "${P}2" ] && mount -t ext4 -o ro,noload "${P}2" "$M/root" && r=y
+    [ -b "${P}3" ] && mount -t ext4 -o ro,noload "${P}3" "$M/data" && dd=y
+
+    HOST=$(head -1 "$M/root/etc/hostname" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+    SN=$(sed -n 's/^[[:space:]]*hostrename@\([^[:space:]#]*\).*/\1/p' "$M/boot/starter.txt" 2>/dev/null | head -1 | tr -cd 'A-Za-z0-9._-')
+    VER=$(head -1 "$M/boot/VERSION" 2>/dev/null | awk '{print $1}' | tr -cd 'A-Za-z0-9._-')
+    ROLE=$(ls "$M/boot/wifi" 2>/dev/null | grep -- '-sync-' | sed 's/\.nmconnection$//' | tr '\n' ' ' | sed 's/ $//')
+    LABEL=${SN:-${HOST:-card-$(date +%H%M%S)}}
+
+    if [ $b = y ]; then
+        dd if="${P}1" bs=4M status=none 2>>"$W/errors.txt" | zstd -q -1 -T2 -o "$W/p1-boot.img.zst" 2>>"$W/errors.txt"
+        mkdir -p "$W/boot"
+        (cd "$M/boot" && cp -a --parents config.txt cmdline.txt starter.txt VERSION pitools.txt hplayer2.conf wifi "$W/boot/" 2>/dev/null)
+        (cd "$M/boot" && find . -maxdepth 1 -type f \( -name '*.txt' -o -name '*.conf' -o -name '*.cfg' -o -name '*.json' -o -name '*.sh' \) \
+            ! -name 'LICENCE*' -exec cp -a {} "$W/boot/" \; 2>/dev/null)
+    fi
+
+    # /data: everything but media, then media once per distinct file
+    MEDIA_N=0; MEDIA_NEW=0; MEDIA_ERR=0; MEDIA_SET=none
+    if [ $dd = y ]; then
+        # everything but media/ and lost+found/; a file over 100 MB elsewhere is listed, not copied
+        (cd "$M/data" && find . -regextype posix-extended -xdev \( -path ./media -o -path './media.*' -o -path ./lost+found \) -prune -o -type f -size +100M ! -iregex "$MEDIA_RE" -printf '%s %p\n' 2>/dev/null) > "$W/data-bigfiles.txt"
+        [ -s "$W/data-bigfiles.txt" ] || rm -f "$W/data-bigfiles.txt"
+        (cd "$M/data" && find . -regextype posix-extended -xdev \( -path ./media -o -path './media.*' -o -path ./lost+found \) -prune -o \( -type f -size -100M ! -iregex "$MEDIA_RE" -o -type l \) -print0 2>/dev/null \
+            | tar --null -T - -czf "$W/data-nomedia.tgz" 2>>"$W/errors.txt")
+        # media is NOT copied (Thomas 17/12: the artists asked for it to be deleted): names and sizes only
+        (cd "$M/data" && find . -regextype posix-extended -xdev -type f \( -path './media/*' -o -path './media.*/*' -o -iregex "$MEDIA_RE" \) \
+            -printf '%s\t%TY-%Tm-%Td\t%p\n' 2>/dev/null | sort -t$'\t' -k3) > "$W/media-list.txt"
+        MEDIA_N=$(grep -c '\./media/' "$W/media-list.txt")
+        [ -s "$W/media-list.txt" ] && MEDIA_SET=$(cut -f1,3 "$W/media-list.txt" | md5sum | cut -c1-8)
+    fi
+
+    # rootfs: the checklist's manifest (comparable with the packs' tree files) + what to keep
+    if [ $r = y ]; then
+        set_state "READING rootfs"
+        (cd "$M/root" && find opt/Pi-tools etc usr/local -path '*/.git' -prune -o -type f -print0 2>/dev/null | sort -z | xargs -0 md5sum) > "$W/root.md5" 2>/dev/null
+        # the whole rootfs, bit for bit (read later with debugfs, no root needed): whatever was customised is in it
+        set_state "READING rootfs image"
+        dd if="${P}2" bs=4M status=none 2>>"$W/errors.txt" | zstd -q -1 -T2 -o "$W/p2-rootfs.img.zst" 2>>"$W/errors.txt"
+        # every file's size/mtime/mode: the quick diff against the base image
+        (cd "$M/root" && find . -regextype posix-extended -xdev -printf '%y %m %s %TY-%Tm-%Td_%TH:%TM %p\n' 2>/dev/null | sort -k5) > "$W/root-stat.txt"
+        # rootfs media is the artists' too: list it, the image above is the only copy (purge on request)
+        (cd "$M/root" && find . -regextype posix-extended -xdev -type f -iregex "$MEDIA_RE" -size +1M -printf '%s\t%p\n' 2>/dev/null) > "$W/root-media-list.txt"
+        [ -s "$W/root-media-list.txt" ] || rm -f "$W/root-media-list.txt"
+        for g in "$M"/root/opt/*/.git "$M"/data/*/.git; do
+            [ -e "$g" ] || continue
+            rd=${g%/.git}; n=$(basename "$rd")
+            { git -c safe.directory='*' -C "$rd" --no-optional-locks log -1 --format='%H %cs %s'
+              git -c safe.directory='*' -C "$rd" --no-optional-locks rev-parse --abbrev-ref HEAD
+              git -c safe.directory='*' -C "$rd" --no-optional-locks status --porcelain
+              git -c safe.directory='*' -C "$rd" --no-optional-locks stash list
+              git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline -8; } > "$W/git-$n.txt" 2>&1
+            git -c safe.directory='*' -C "$rd" --no-optional-locks diff HEAD > "$W/git-$n.diff" 2>/dev/null
+            if [ -n "$(git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline HEAD --branches --not --remotes 2>/dev/null | head -1)" ]; then
+                git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline HEAD --branches --not --remotes > "$W/git-$n.local-commits.txt" 2>/dev/null
+                git -c safe.directory='*' -C "$rd" --no-optional-locks format-patch -q -o "$W/patches-$n" HEAD --branches --not --remotes 2>/dev/null
+            fi
+            [ -s "$W/git-$n.diff" ] || rm -f "$W/git-$n.diff"
+        done
+        # the checklist's file name, kept for its readers
+        [ -f "$W/git-HPlayer2.txt" ] && { head -1 "$W/git-HPlayer2.txt"; sed -n '3,$p' "$W/git-HPlayer2.txt" | grep -E '^( M|M |\?\?| D|A |MM)' ; } > "$W/hplayer2.txt"
+    fi
+
+    # kernel complaints about this device during the read
+    journalctl -k --since "$kstart" --no-pager 2>/dev/null | grep -E "(dev |\[|\b)${d}(p?[0-9]+)?\b" | grep -i -E "error|fail|offline|critical|reset" > "$W/kernel.txt"
+    IOERR=$(grep -c -i 'I/O error' "$W/kernel.txt")
+
+    # ── the summary (the checklist's lines + the extras) ──
+    HP=$(head -1 "$W/hplayer2.txt" 2>/dev/null | cut -c1-12)
+    HPE=$(tail -n +2 "$W/hplayer2.txt" 2>/dev/null | grep -c .)
+    PTB=$([ -d "$M/data/pt-backup-2026-09-28" ] && echo present || { [ $dd = y ] && echo ABSENT || echo '?'; })
+    DIAG=$(cat "$M/data/var/diag-armed" 2>/dev/null || echo absent)
+    TRAIL=$(ls "$M/data/var/log/journal-export" 2>/dev/null | sed -n '$p')
+    SBD=$W
+    sbval() { grep -E "^$2:" "$SBD/sb-p$1.txt" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//'; }
+    fsx()   { sed -n 's/^e2fsck-exit=//p' "$SBD/fsck-p$1.txt" 2>/dev/null; }
+    {
+        echo "== $LABEL  (reader $TAB …${SERIAL: -6}, $(date '+%H:%M'))  mounted: boot=$b root=$r data=$dd"
+        echo "host: $HOST | starter: $(grep -i -E '^[[:space:]]*(hostrename|hplayer2|synczinc)' "$M/boot/starter.txt" 2>/dev/null | tr -s ' \n' ' ') | VERSION: ${VER:-?}"
+        echo "role: ${ROLE:-none}  | wifi/: $(ls "$M/boot/wifi" 2>/dev/null | tr '\n' ' ')"
+        echo "hdmi: $(grep -E '^[[:space:]]*(hdmi_|config_hdmi_boost|disable_overscan|framebuffer_|dtoverlay=vc4)' "$M/boot/config.txt" 2>/dev/null | tr -d '\r' | tr '\n' ' ')"
+        echo "hplayer2: ${HP:-?} local-edits=$HPE | checkouts: $(cd "$W" && ls git-*.txt 2>/dev/null | sed 's/git-//;s/\.txt//' | tr '\n' ' ')| diffs: $(cd "$W" && ls git-*.diff 2>/dev/null | tr '\n' ' ')"
+        echo "pt-backup-2026-09-28: $PTB"
+        echo "diag-armed: $DIAG | hp-prev-head: $(cat "$M/data/hp-prev-head" 2>/dev/null || echo absent)"
+        echo "trail: $(ls "$M/data/var/log/journal-export" 2>/dev/null | sed -n '1p;$p' | tr '\n' ' ')| blackbox.log $(du -h "$M/data/var/log/blackbox.log" 2>/dev/null | cut -f1)"
+        for p in 2 3; do echo "fs p$p: $(grep -E '^(Filesystem state|FS Error count|Mount count|Last mount time|Last write time)' "$W/sb-p$p.txt" 2>/dev/null | tr -s ' ' | tr '\n' ' ')$(tail -1 "$W/fsck-p$p.txt" 2>/dev/null)"; done
+        echo "media (listed, NOT copied): $MEDIA_N file(s) in /data/media, set $MEDIA_SET$([ -s "$W/root-media-list.txt" ] && echo " · $(wc -l < "$W/root-media-list.txt") media file(s) on the rootfs, see root-media-list.txt")"
+        echo "local commits never pushed: $(cd "$W" && ls git-*.local-commits.txt 2>/dev/null | sed 's/git-//;s/\.local-commits\.txt//' | tr '\n' ' ')"
+        echo "kernel: $IOERR I/O error line(s) during the read$( [ -s "$W/kernel.txt" ] && echo " — see kernel.txt")"
+    } > "$W/summary.txt"
+
+    # ── verdict ──
+    VERDICT=OK; REASON=""
+    [ "$b$r$dd" = yyy ]                     || { VERDICT=HOLD; REASON+="mount boot=$b root=$r data=$dd; "; }
+    [ "$IOERR" -gt 0 ] || [ "$MEDIA_ERR" -gt 0 ] && { VERDICT=HOLD; REASON+="I/O errors ($IOERR kernel, $MEDIA_ERR media) → image it, condemn; "; }
+    [ -n "$ROLE" ] && [ "$PTB" = ABSENT ]   && { VERDICT=HOLD; REASON+="sync player without pt-backup-2026-09-28 = rollback signature → condemn?; "; }
+    [ -n "$ROLE" ] && [ $dd = y ] && [ "$MEDIA_N" = 0 ] && { VERDICT=HOLD; REASON+="sync player with no media; "; }
+    case "$VER" in 7.5*) [ -z "$SN" ] || [ "$SN" = player-000 ] && { VERDICT=HOLD; REASON+="already a fresh 7.5 card — done before?; "; } ;; esac
+    is_keep "$LABEL" "$HOST" "$SN"         && { VERDICT=HOLD; REASON+="§B bench player (KEEP list) — boot it on its old card first, or [b] to skip §B; "; }
+    for p in 2 3; do [ "$(fsx $p)" = "" ] || [ "$(fsx $p)" -lt 4 ] || REASON+="(p$p e2fsck exit $(fsx $p): errors recorded, not a hold) "; done
+    echo "verdict: $VERDICT  ${REASON}" >> "$W/summary.txt"
+
+    umount -q "$M/boot" "$M/root" "$M/data" 2>/dev/null
+
+    ask_number      # after the capture: a card waiting for its number is already read in full
+
+    # file it under its name (mkdir is the cross-tab lock on the name)
+    local base=$LABEL i=1
+    while ! mkdir "$DAY/cards/$LABEL" 2>/dev/null; do i=$((i+1)); LABEL="$base~$i"; done
+    O=$DAY/cards/$LABEL
+    mv -T "$W" "$O" 2>/dev/null || { cp -a "$W/." "$O/" && rm -rf "$W"; }
+    sed -i "1s/^== $base /== $LABEL /" "$O/summary.txt"
+    chown -R "$INVOKER": "$O"
+    [ -n "$NUM" ] && echo "$NUM" > "$RUN/num-$LABEL"
+    echo "number: ${NUM:-none} ($NUM_SRC) → fresh name $NEWNAME" >> "$O/summary.txt"
+
+    SBD=$O
+    L_FIELDS="$HOST,$SN,$VER,${ROLE// /+},${HP:-},$HPE,$PTB,$DIAG,$TRAIL,$(sbval 2 'Filesystem state' | tr ' ,' '_;'),$(fsx 2),$(sbval 3 'Filesystem state' | tr ' ,' '_;'),$(fsx 3),$(sbval 3 'Mount count'),$IOERR,$MEDIA_N,$MEDIA_NEW,$MEDIA_SET"
+}
+
+ledger() {  # ledger <burn result>
+    local reason=${REASON//,/;}
+    (
+        flock 7
+        [ -s "$LEDGER" ] || echo "$LEDGER_HEAD" > "$LEDGER"
+        echo "$(date -Is),$TAB,$SERIAL,$LABEL,${NUM:-},$NEWNAME,$L_FIELDS,$VERDICT,\"${reason%; }\",$1,$READ_S,$(( $(date +%s) - T0 ))" >> "$LEDGER"
+    ) 7>"$RUN/ledger.lock"
+    chown "$INVOKER": "$LEDGER" 2>/dev/null
+}
+
+burn_slot() {  # take one of CAP burn tokens (fd 8), across all tabs
+    local i
+    while :; do
+        for i in $(seq 1 "$CAP"); do
+            exec 8>"$RUN/burn-slot-$i.lock"
+            flock -n 8 && return 0
+            exec 8>&-
+        done
+        set_state WAIT-BURN "all $CAP burn slots busy"
+        sleep 3
+    done
+}
+
+burn_card() {  # burn_card <disk> → BURN_RES
+    local d=$1 D=/dev/$1 P=/dev/$1 p rc
+    [[ $d =~ [0-9]$ ]] && P=${D}p
+    burn_slot
+    d=$(dev_of "$SERIAL") || { BURN_RES=card-gone; exec 8>&-; return 1; }
+    D=/dev/$d; P=$D; [[ $d =~ [0-9]$ ]] && P=${D}p
+    blockdev --setrw "$D"; for p in "$P"[0-9]*; do [ -b "$p" ] && blockdev --setrw "$p"; done
+    . "$KIT/postop.conf"            # IMG may have moved on since this tab started (7.5 → 7.5.1)
+    set_state BURNING "$(basename "$IMG" .img) → burn, verify, p4"
+    BURNBATCH_LOG=$DAY/burn-batch.csv bash "$BURN" -y --no-fsck --flightbox "$IMG" "$SERIAL" 2>&1 | tee "$O/burn.txt"
+    rc=${PIPESTATUS[0]}
+    exec 8>&-
+    chown "$INVOKER": "$O/burn.txt"
+    if [ "$rc" = 0 ]; then
+        BURN_RES=verified$(grep -q 'p4 ok' "$O/burn.txt" && echo +p4 || { grep -q REFUSED "$O/burn.txt" && echo -p4refused; })
+        stamp_name; BURN_RES+=" $NAME_RES"
+        return 0
+    fi
+    BURN_RES=FAILED; return 1
+}
+
+wait_pull() {
+    set_state "PULL" "$1"
+    local n=0
+    while d=$(dev_of "$SERIAL") && [ "$(size_of "$d")" -gt 0 ]; do [ $((n % 8)) = 0 ] && printf '\a'; n=$((n+1)); sleep 4; done
+}
+
+# ── the loop ───────────────────────────────────────────────────────────────────────────────
+while :; do
+    LABEL="-"; set_state WAITING "insert the next card"; title "$TAB · waiting"
+    echo; echo "${B}[$TAB] waiting for a card…${N}"
+    while :; do d=$(dev_of "$SERIAL") && [ "$(size_of "$d")" -gt 0 ] && break; sleep 1; done
+    sleep 2; udevadm settle; d=$(dev_of "$SERIAL") || continue
+    T0=$(date +%s)
+    title "$TAB · reading"
+    echo "${B}[$TAB] card in ($(( $(size_of "$d") / 2097152 )) GB) — reading, read-only…${N}"
+    read_card "$d"
+    READ_S=$(( $(date +%s) - T0 ))
+    title "$TAB · $LABEL"
+    echo; cat "$O/summary.txt"
+
+    BURN_RES=not-burned
+    if [ "$VERDICT" = HOLD ]; then
+        set_state HOLD "${REASON%; }"
+        banner "$Y" "HOLD $LABEL — ${REASON%; }"
+        while :; do
+            printf '\a'
+            ask "  [i] image the whole card first (§C) · [b] burn it now · [k] keep it, no burn · [r] re-read: "
+            case "$REPLY" in
+                i)  set_state IMAGING "$LABEL.img"
+                    d=$(dev_of "$SERIAL") || { echo "card gone"; break; }
+                    dd if="/dev/$d" of="$DAY/images/$LABEL.img" bs=4M conv=noerror,sync status=progress 2>&1 | tail -3
+                    chown "$INVOKER": "$DAY/images/$LABEL.img"
+                    echo "  imaged → $DAY/images/$LABEL.img"; set_state HOLD "imaged; ${REASON%; }" ;;
+                b)  VERDICT=OK; REASON+="burned on Thomas's [b]; "; break ;;
+                k)  BURN_RES=kept; break ;;
+                r)  d=$(dev_of "$SERIAL") || break; rm -rf "$O" "$RUN/num-$LABEL"; sed -i "0,/^${NUM:-x}\$/{/^${NUM:-x}\$/d}" "$RUN/numbers.txt" 2>/dev/null; read_card "$d"; cat "$O/summary.txt"; [ "$VERDICT" = OK ] && break ;;
+            esac
+        done
+    fi
+    if [ "$VERDICT" = OK ] && [ "$BURN_RES" = not-burned ] && [ ! -e "$RUN/autoburn" ]; then
+        # the gate: until Claude has checked the first reads, a burn waits for a go
+        set_state READY "read on disk — Enter in the tab, or Claude's auto-burn"
+        banner "$B" "$TAB READY  $LABEL → $NEWNAME — read on disk. Enter = burn now (or wait for Claude's go)"
+        while [ ! -e "$RUN/autoburn" ]; do read -r -t 3 _ && break; done
+    fi
+    if [ "$VERDICT" = OK ] && [ "$BURN_RES" = not-burned ]; then
+        d=$(dev_of "$SERIAL") && burn_card "$d"
+    fi
+    ledger "$BURN_RES"
+    case "$BURN_RES" in
+        verified*) banner "$G" "$TAB DONE  $LABEL → $NEWNAME (card nº ${NUM:-?}) — $(basename "$IMG" .img) verified. PULL it → back into ITS Pi." ;;
+        kept)      banner "$Y" "$TAB KEPT  $LABEL — not burned. PULL it, keep it with its Pi (§B / §C)." ;;
+        *)         banner "$R" "$TAB $BURN_RES  $LABEL — PULL it, set it aside, tell Claude." ;;
+    esac
+    wait_pull "$LABEL: $BURN_RES"
+done

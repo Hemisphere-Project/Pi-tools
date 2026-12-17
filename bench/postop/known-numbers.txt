@@ -1,0 +1,6 @@
+# <card name> <number on the card> <source> — the station names these without asking
+# MBA garden: Runbooks biennale-MBA/dumps/2026-09-22/FINDINGS.md (W6 read as 68 by Thomas 17/12 — see W2)
+W1 67 findings-22/09
+W3 69 findings-22/09
+W4 70 findings-22/09
+W5 71 findings-22/09

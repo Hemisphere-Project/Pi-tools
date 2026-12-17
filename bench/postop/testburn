@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# testburn — burn ONE test card from the 7.5.1 golden, the way the station will burn the fleet.
+#   sudo ~/postop/kit/testburn [NAME]          NAME default player-073
+# 1. checks the image named in postop.conf (IMG) against IMG_SHA, when IMG_SHA is set for it
+# 2. lists the readers; burns the one card in them with burn-batch -y --flightbox (fsck of the image
+#    first, cmp of the card after, p4 laid out)
+# 3. names the card: hostrename@player-000 -> hostrename@NAME in p1's starter.txt
+# Then: put the card in a player, boot it, and tell Claude it is up.
+set -u
+KIT=$(cd "$(dirname "$0")" && pwd)
+. "$KIT/postop.conf"
+NAME=${1:-player-073}
+B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; N=$'\e[0m'
+die() { echo "${R}testburn: $*${N}" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run it with sudo"
+[[ $NAME =~ ^player-[0-9]{3}$ ]] || die "NAME must look like player-NNN (got $NAME)"
+[ -f "$IMG" ] || die "no image at $IMG (postop.conf IMG)"
+[ -x "$BURN" ] || [ -f "$BURN" ] || die "no burn-batch at $BURN (postop.conf BURN)"
+
+echo "${B}image${N}  $IMG"
+if [ -n "${IMG_SHA:-}" ]; then
+    echo "checking sha256…"
+    got=$(sha256sum "$IMG" | cut -d' ' -f1)
+    [ "$got" = "$IMG_SHA" ] || die "sha256 $got is not IMG_SHA $IMG_SHA"
+    echo "${G}sha256 ok${N}"
+fi
+
+echo; echo "${B}readers${N}"; bash "$BURN" -l
+mapfile -t cards < <(lsblk -dn -o NAME,RM,TRAN,SIZE -b | awk '$2==1 && ($3=="usb" || $1 ~ /^mmcblk/) && $4>0 {print $1}')
+[ "${#cards[@]}" = 1 ] || die "${#cards[@]} cards in the readers: leave exactly one (the test card)"
+d=${cards[0]}; D=/dev/$d; P=$D; [[ $d =~ [0-9]$ ]] && P=${D}p
+serial=$(udevadm info --query=property --name="$D" | sed -n 's/^ID_SERIAL_SHORT=//p' | head -1)
+[ -z "$serial" ] && serial=$D
+echo; echo "${B}card${N}   $D ($(( $(blockdev --getsize64 "$D") / 1000000000 )) GB, reader $serial) → $NAME"
+read -r -p "burn it? [y/N] " a; [ "$a" = y ] || die "nothing written"
+
+BURNBATCH_LOG=$DAY/burn-batch.csv bash "$BURN" -y --flightbox "$IMG" "$serial" || die "burn-batch failed"
+
+udevadm settle; sleep 1; blockdev --rereadpt "$D" 2>/dev/null; udevadm settle
+mp=$(mktemp -d); mount -t vfat "${P}1" "$mp" || die "cannot mount ${P}1 to name the card"
+sed -i "s/^hostrename@player-000/hostrename@$NAME/" "$mp/starter.txt"
+grep -q "^hostrename@$NAME" "$mp/starter.txt" && echo "${G}named $NAME${N}" || echo "${R}NAME NOT SET${N}"
+head -c 300 "$mp/VERSION"; echo
+sync; umount "$mp"; rmdir "$mp"
+echo; echo "${B}done${N} — put the card in a player, boot it, and tell Claude « $NAME booted »."

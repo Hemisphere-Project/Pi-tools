@@ -1,0 +1,11 @@
+# sdhub slots — « <number> <key> [label] », one line per physical reader slot: sticker the reader.
+# sn:<usb serial>        the reader's own serial — the number follows the READER to any port
+# sn:<serial>:<lun>      one slot of a multi-slot reader (every slot answers the same serial)
+# path:<udev ID_PATH>    no serial, or one shared with another reader — the number belongs to the PORT
+# Renumber: sudo ~/postop/kit/sdhub learn  (or edit the numbers here; a key appears once)
+1 sn:0706220000009686 SanDisk SDDR-B531 port 3.4.4
+2 sn:0705220000017284 SanDisk SDDR-B531 port 3.4.3
+3 sn:0706220000012484 SanDisk SDDR-B531 port 3.4.2
+4 sn:0706220000005140 SanDisk SDDR-B531 port 2.4
+5 sn:0705220000011158 SanDisk SDDR-B531 port 2.2
+6 sn:AA00000000015055 SMI USB_DISK port 1

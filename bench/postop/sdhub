@@ -1,0 +1,939 @@
+#!/usr/bin/env bash
+# sdhub — ONE terminal for every card reader on the bench. Each reader is a numbered SLOT with a
+# sticker; a card going into any slot runs the whole post-op path on its own, side by side:
+#
+#   insert → IDENTIFY (name, number guess) → CAPTURE (station's §A read: raw p1/p2 zst, boot files,
+#   root stat, media LIST only, git state + local commits as patches, /data without media)
+#   → the number is asked only when the name does not say it (the question goes out during the
+#   capture; answer it whenever) → HOLD rules as in station (KEEP list, fresh 7.5, I/O errors…)
+#   → BURN + VERIFY + p4 (Pi-tools burn-batch) only when $RUN/autoburn exists, ≤ CAP burns at
+#   once across every slot AND any station tab still running (the same burn-slot lock files)
+#   → « slot N: player-NNN DONE — unplug ».  Autoburn OFF: « READ — unplug » (or `b N` burns it).
+#   Pull a card mid-work: that slot alone says ABORTED; the others carry on.
+#
+#   sudo ~/postop/kit/sdhub                 # the station: one live table, one prompt line
+#   sudo ~/postop/kit/sdhub learn           # number the readers: pull every card, then put one
+#                                           #   card in each reader in sticker order (1, 2, 3…)
+#        ~/postop/kit/sdhub learn --append  #   keep the numbers you have, add readers after them
+#        ~/postop/kit/sdhub --sim DIR [...] # the same, on fake readers (see sdhub-sim; never root)
+#
+# At the prompt:  <answer>        answers the question shown (Enter = the [default])
+#                 N:<answer>      answers slot N's question, whatever is shown
+#                 b N             burn slot N's card now (a READ card, autoburn off)
+#                 go N            work slot N's card (a card that was in before sdhub started)
+#                 q / Ctrl-C      quit — asks first when slots are busy: [k]ill them / [d]etach
+#                                 (they finish in the background; sdhub re-attaches next start)
+#                 ?               help
+# Claude can answer too:  echo 68 > $RUN/answer-slot3     ·  burn go:  echo burn > $RUN/cmd-slot3
+#
+# Slots: $KIT/slots.txt, « <number> <key> [label] ». key sn:<usb serial> follows the reader to any
+# port; sn:<serial>:<lun> is one slot of a multi-slot reader; path:<udev ID_PATH> is a reader with
+# no serial (or one shared with another reader): that number belongs to the USB PORT.
+# A reader never seen before gets the next number (max + 1), loudly, and is appended.
+#
+# Files in $RUN (= $DAY/run): slot<N>.log (plain log per slot), slot<N>.st (the slot's line),
+# slot<N>.ask / answer-slot<N> (the question queue), state-slot<N> (for `board`), sdhub-events.log.
+# Output as station's: $DAY/cards/<name>/, $DAY/ledger.csv (tab = S<N>); pulled mid-read →
+# $DAY/cards/_aborted/. Never writes a card that is not in a removable USB/SD reader slot, not the
+# laptop's disks, not a card mounted anywhere, not one over 256 GB.
+set -uo pipefail
+SELF=$(readlink -f "$0"); SELF_DIR=$(dirname "$SELF")
+
+usage() { sed -n '2,/^set -uo/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+MODE=run; SIM=""; HEADLESS=0; APPEND=0; W_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        learn)       MODE=learn ;;
+        --append)    APPEND=1 ;;
+        --sim)       SIM=$(readlink -f "${2:?--sim needs a directory}"); shift ;;
+        --headless)  HEADLESS=1 ;;
+        __worker)    MODE=worker; W_ARGS=("${2:?}" "${3:?}"); shift 2 ;;
+        -h|--help)   usage; exit 0 ;;
+        *)           echo "sdhub: unknown argument '$1' (sdhub -h)"; exit 2 ;;
+    esac
+    shift
+done
+[ -t 0 ] && [ -t 1 ] || HEADLESS=1
+
+# ── where things are ────────────────────────────────────────────────────────────────────────
+if [ -n "$SIM" ]; then
+    [ -f "$SIM/.sdhub-sim" ] || { echo "sdhub: $SIM is not a sim dir (make one: $SELF_DIR/sdhub-sim init $SIM)"; exit 2; }
+    [ "$(id -u)" = 0 ] && { echo "sdhub: --sim never runs as root"; exit 2; }
+    KIT=$SIM/kit
+else
+    KIT=$SELF_DIR
+fi
+CONF=$KIT/postop.conf
+. "$CONF"
+. "$SELF_DIR/lib-station.sh"
+if [ -n "$SIM" ]; then
+    case "$BURN" in "$SIM"/*) ;; *) echo "sdhub --sim: BURN must be the sim's fake burner, not $BURN"; exit 2 ;; esac
+    case "$DAY" in "$SIM"/*) ;; *) echo "sdhub --sim: DAY must live in the sim dir, not $DAY"; exit 2 ;; esac
+fi
+INVOKER=${SUDO_USER:-$(id -un)}
+RUN=$DAY/run
+SLOTS=$KIT/slots.txt
+LEDGER=$DAY/ledger.csv
+LEDGER_HEAD="ts,tab,reader,name,number,new_name,hostname,starter_name,version,role,hplayer2,hp_edits,pt_backup,diag,trail_last,p2_state,p2_fsck,p3_state,p3_fsck,p3_mounts,io_errors,media_files,media_new,media_set,verdict,reason,burn,read_s,total_s"
+EVENTS=$RUN/sdhub-events.log
+umask 022
+
+# ── fake hardware (--sim): files for devices, a text file for udev, a mount table of symlinks ─
+if [ -n "$SIM" ]; then
+    hw_blocklist() { ls "$SIM/sys/block" 2>/dev/null; }
+    hw_sys()       { cat "$SIM/sys/block/$1/$2" 2>/dev/null; }
+    hw_udev()      { cat "$SIM/udev/$1" 2>/dev/null; }
+    hw_devid()     { stat -c '%Y.%i' "$SIM/udev/$1" 2>/dev/null; }
+    hw_dev()       { echo "$SIM/dev/$1"; }
+    hw_isblk()     { [ -f "$1" ]; }
+    hw_settle()    { :; }
+    hw_kernel()    { cat "$SIM/kernel.log" 2>/dev/null; }
+    hw_mounts()    { cat "$SIM/mounts" 2>/dev/null; }
+    hw_sysdisks()  { echo nvme0n1; }
+    hw_blockdev()  { echo "$(date +%T) blockdev $*" >> "$SIM/blockdev.log"; }
+    hw_mount() {    # the partition's tree (sim/tree/<part>) shows up at the mount point, as a symlink
+        local src=${*: -2:1} mp=${*: -1} t
+        t=$(cat "$SIM/tree/${src##*/}" 2>/dev/null)
+        [ -n "$t" ] && [ -d "$t" ] || { echo "mount: $src: wrong fs type, bad superblock (sim)" >&2; return 32; }
+        rmdir "$mp" 2>/dev/null || rm -f "$mp"
+        ln -s "$t" "$mp"
+        ( flock 5; echo "$src $mp sim ro 0 0" >> "$SIM/mounts" ) 5>"$SIM/mounts.lock"
+    }
+    hw_umount() {
+        local a rc=0
+        for a in "$@"; do
+            case "$a" in -*) continue ;; esac
+            if ( flock 5; grep -q " $a " "$SIM/mounts" 2>/dev/null || exit 1
+                 awk -v m="$a" '$2 != m' "$SIM/mounts" > "$SIM/mounts.tmp"; mv -f "$SIM/mounts.tmp" "$SIM/mounts" ) 5>"$SIM/mounts.lock"; then
+                [ -L "$a" ] && { rm -f "$a"; mkdir -p "$a"; }
+            else
+                rc=32
+            fi
+        done
+        return $rc
+    }
+    sim_stat_add() {   # sim_stat_add <disk> <field> <sectors>: the kernel's I/O counters, faked
+        local f=$SIM/sys/block/$1/stat
+        ( flock 5; awk -v k="$2" -v n="$3" '{ $k += n; print }' "$f" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" ) 5>"$f.lock"
+    }
+    hw_rawread() {     # reads the fake node in 256 KB chunks at the reader's sim speed; fails if the card leaves
+        local f=$1 d i n delay
+        d=${f##*/}; d=${d%%[0-9]*}
+        n=$(( ($(stat -c %s "$f" 2>/dev/null || echo 0) + 262143) / 262144 ))
+        delay=$(cat "$SIM/sys/block/$d/delay" 2>/dev/null || echo 0.02)
+        for ((i = 0; i < n; i++)); do
+            [ "$(size_of "$d")" -gt 0 ] && [ -f "$f" ] || { echo "dd: error reading '$f': Input/output error (sim: card gone)" >&2; return 1; }
+            dd if="$f" bs=256K skip=$i count=1 status=none
+            sim_stat_add "$d" 3 512
+            sleep "$delay"
+        done
+    }
+    hw_image() { hw_rawread "$1" > "$2"; }
+fi
+
+event() { ( flock 5; echo "$(date +%T) $*" >> "$EVENTS" ) 5>"$RUN/sdhub-events.lock"; }
+
+# ── readers: which disks are slots, and which slot each one is ─────────────────────────────
+declare -A P_GEN=() P_SHORT=() P_SERIAL=() P_PATH=() P_INST=() P_USB=() P_BUS=() P_RM=() P_LABEL=()
+props() {   # props <disk>: its udev identity, cached until the reader re-enumerates
+    local d=$1 gen u v m port
+    gen=$(hw_devid "$d")
+    [ -n "$gen" ] && [ "${P_GEN[$d]:-}" = "$gen" ] && return 0
+    u=$(hw_udev "$d")
+    P_GEN[$d]=$gen
+    P_SHORT[$d]=$(sed -n 's/^ID_SERIAL_SHORT=//p' <<<"$u" | head -1)
+    P_SERIAL[$d]=${P_SHORT[$d]:-$(sed -n 's/^ID_SERIAL=//p' <<<"$u" | head -1)}
+    P_PATH[$d]=$(sed -n 's/^ID_PATH=//p' <<<"$u" | head -1)
+    P_INST[$d]=$(sed -n 's/^ID_INSTANCE=//p' <<<"$u" | head -1)
+    [ -z "${P_INST[$d]}" ] && [[ ${P_PATH[$d]} =~ scsi-[0-9]+:[0-9]+:([0-9]+:[0-9]+)$ ]] && P_INST[$d]=${BASH_REMATCH[1]}
+    P_USB[$d]=${P_PATH[$d]%-scsi-*}
+    P_BUS[$d]=$(sed -n 's/^ID_BUS=//p' <<<"$u" | head -1)
+    P_RM[$d]=$(hw_sys "$d" removable)
+    v=$(sed -n 's/^ID_VENDOR=//p' <<<"$u" | head -1); m=$(sed -n 's/^ID_MODEL=//p' <<<"$u" | head -1)
+    port=$(sed -n 's/.*-usb[v0-9]*-[0-9]*:\([0-9.]*\):.*/\1/p' <<<"${P_PATH[$d]}")
+    P_LABEL[$d]="$v $m${port:+ port $port}"
+    [[ $d == mmcblk* ]] && P_LABEL[$d]="SD slot $d"
+    P_LABEL[$d]=$(tr -cd 'A-Za-z0-9 ._:-' <<<"${P_LABEL[$d]}" | sed 's/^ *//')
+}
+is_candidate() {   # a reader slot (holding a card or not): removable USB disk or SD slot, not ours
+    local d=$1
+    case "$d" in
+        sd[a-z]|sd[a-z][a-z]) props "$d"; [ "${P_RM[$d]}" = 1 ] && [ "${P_BUS[$d]}" = usb ] || return 1 ;;
+        mmcblk[0-9]|mmcblk[0-9][0-9]) props "$d" ;;
+        *) return 1 ;;
+    esac
+    [[ " ${SYSDISKS:-} " == *" $d "* ]] && return 1
+    return 0
+}
+scan_cands() { CANDS=(); local d; for d in $(hw_blocklist); do is_candidate "$d" && CANDS+=("$d"); done; return 0; }
+
+key_of() {   # key_of <disk>: the key a reader seen for the first time gets
+    local d=$1 x share=0 other=0
+    if [[ $d == mmcblk* ]] || [ -z "${P_SHORT[$d]}" ]; then echo "path:${P_PATH[$d]:-dev-$d}"; return; fi
+    for x in "${CANDS[@]}"; do
+        [ "$x" = "$d" ] && continue
+        [ "${P_SHORT[$x]}" = "${P_SHORT[$d]}" ] || continue
+        share=1; [ "${P_USB[$x]}" = "${P_USB[$d]}" ] || other=1
+    done
+    if   [ $share = 0 ]; then echo "sn:${P_SHORT[$d]}"                       # its own serial: follows the reader
+    elif [ $other = 0 ]; then echo "sn:${P_SHORT[$d]}:${P_INST[$d]}"         # a multi-slot reader: one key per LUN
+    else                      echo "path:${P_PATH[$d]}"; fi                  # two readers, one serial: the port decides
+}
+key_hits() {   # key_hits <key>: the attached reader disks that key designates (one, or it is ambiguous)
+    local k=$1 x v s i=""
+    case "$k" in
+        path:*) v=${k#path:}; for x in "${CANDS[@]}"; do [ "${P_PATH[$x]:-dev-$x}" = "$v" ] && echo "$x"; done ;;
+        sn:*)   v=${k#sn:}; s=${v%%:*}; [[ $v == *:* ]] && i=${v#*:}
+                for x in "${CANDS[@]}"; do
+                    [ -n "${P_SHORT[$x]}" ] && [ "${P_SHORT[$x]}" = "$s" ] || continue
+                    [ -z "$i" ] || [ "${P_INST[$x]}" = "$i" ] || continue
+                    echo "$x"
+                done ;;
+    esac
+}
+
+slots_header() {
+    cat <<'EOF'
+# sdhub slots — « <number> <key> [label] », one line per physical reader slot: sticker the reader.
+# sn:<usb serial>        the reader's own serial — the number follows the READER to any port
+# sn:<serial>:<lun>      one slot of a multi-slot reader (every slot answers the same serial)
+# path:<udev ID_PATH>    no serial, or one shared with another reader — the number belongs to the PORT
+# Renumber: sudo ~/postop/kit/sdhub learn  (or edit the numbers here; a key appears once)
+EOF
+}
+declare -A SLOT_KEY=() SLOT_LBL=() SLOT_BY_KEY=()
+load_slots() {
+    SLOT_KEY=(); SLOT_LBL=(); SLOT_BY_KEY=()
+    [ -f "$SLOTS" ] || return 0
+    local n k rest
+    while read -r n k rest; do
+        [[ $n =~ ^[0-9]+$ ]] && [ -n "$k" ] || continue
+        SLOT_KEY[$n]=$k; SLOT_LBL[$n]=$rest; SLOT_BY_KEY[$k]=$n
+    done < "$SLOTS"
+}
+add_slot() {   # add_slot <key> <label> -> NEW_SLOT (max + 1), appended to slots.txt
+    local n=0 x
+    for x in "${!SLOT_KEY[@]}"; do [ "$x" -gt "$n" ] && n=$x; done
+    n=$((n + 1))
+    [ -s "$SLOTS" ] || slots_header > "$SLOTS"
+    printf '%s %s %s\n' "$n" "$1" "$2" >> "$SLOTS"
+    chown "$INVOKER": "$SLOTS" 2>/dev/null
+    SLOT_KEY[$n]=$1; SLOT_LBL[$n]=$2; SLOT_BY_KEY[$1]=$n; NEW_SLOT=$n
+}
+slot_nums() { printf '%s\n' "${!SLOT_KEY[@]}" | sort -n; }
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# WORKER — one card in one slot, from insertion to « unplug ». Its own process and session:
+# Ctrl-C in the terminal never reaches it; sdhub kills its group when the card leaves mid-I/O.
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+set_state() {   # set_state <STAGE> [message]: the slot's line on the screen, the board's line, the slot log
+    STAGE=$1
+    local msg=${2:-} now; now=$(date +%s)
+    if [[ " IDENTIFY CAPTURE IMAGING BURN VERIFY P4 STAMP " == *" $1 "* ]]; then watch_start; else watch_stop; fi
+    case "$1" in DONE|READ-DONE|KEPT|FAILED|REFUSED|ABORTED) TEND=${TEND:-$now} ;; *) TEND="" ;; esac
+    msg=${msg//|//}; msg=${msg//$'\n'/ }
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$1" "$LABEL" "${NUM:-}" "$NUM_SRC" "${GUESS:-}" "$T0" "$TEND" "$PROG" "$NEWNAME" "$msg" > "$ST.tmp" \
+        && mv -f "$ST.tmp" "$ST"
+    printf '%s|%s|%s|%s|%s\n' "$TAB" "$1" "$LABEL" "$now" "$msg" > "$RUN/state-slot$SLOT"
+    [ "$1 $msg" = "${LAST_LOGGED:-}" ] || { echo "$(date +%T) $1 $msg"; LAST_LOGGED="$1 $msg"; }
+}
+watch_start() {   # while this slot does I/O on the card: a pull aborts the slot at once, sdhub there or not
+    [ -n "${DEV:-}" ] || return 0
+    [ -n "${WATCH_PID:-}" ] && kill -0 "$WATCH_PID" 2>/dev/null && return 0
+    local d=$DEV pg; pg=$(cut -d' ' -f2 "$RUN/slot$SLOT.pid" 2>/dev/null); pg=${pg:-$$}
+    (
+        trap - TERM INT HUP EXIT
+        z=0
+        while :; do
+            s=$(hw_sys "$d" size)
+            if [ "${s:-0}" -gt 0 ] 2>/dev/null; then z=0; else z=$((z + 1)); fi
+            if [ $z -ge 2 ]; then echo pulled > "$RUN/slot$SLOT.kill"; kill -TERM -- "-$pg" 2>/dev/null; exit 0; fi
+            sleep 0.4
+        done
+    ) </dev/null &
+    WATCH_PID=$!
+}
+watch_stop() { [ -n "${WATCH_PID:-}" ] && kill "$WATCH_PID" 2>/dev/null; WATCH_PID=""; return 0; }
+capture_ok() { card_still_in; }   # read_card's last look before filing
+ask_post() {    # ask_post <kind> <question> [default]: joins the queue at the bottom of the screen
+    ASK_KIND=$1; ASK_Q=$2; ASK_DEF=${3:-}
+    rm -f "$RUN/answer-slot$SLOT"
+    printf '%s|%s|%s|%s\n' "$(date +%s.%N)" "$1" "${3:-}" "${2//|//}" > "$RUN/slot$SLOT.ask.tmp" && mv -f "$RUN/slot$SLOT.ask.tmp" "$RUN/slot$SLOT.ask"
+    echo "$(date +%T) ASK ($1) $2"
+}
+ask_wait() {    # ask_wait keep|abort -> REPLY (typed at the prompt, or relayed in answer-slot<N>)
+                # abort: 1 when the card is pulled meanwhile; keep: the question stands (the read is whole)
+    local A=$RUN/answer-slot$SLOT n=0 noted=0
+    while :; do
+        if [ -e "$A" ]; then
+            sleep 0.3                                    # a relay may still be writing it
+            REPLY=$(head -1 "$A" 2>/dev/null | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-')
+            rm -f "$A" "$RUN/slot$SLOT.ask"
+            echo "$(date +%T) answer: '$REPLY'"
+            return 0
+        fi
+        [ -e "$RUN/slot$SLOT.ask" ] || ask_post "$ASK_KIND" "$ASK_Q" "$ASK_DEF"
+        n=$((n + 1))
+        if [ $((n % 4)) = 0 ] && ! card_still_in; then
+            [ "$1" = abort ] && { rm -f "$RUN/slot$SLOT.ask"; return 1; }
+            [ $noted = 0 ] && { noted=1; set_state "$STAGE" "card pulled — answer anyway: its read is whole and gets filed"; }
+        fi
+        sleep 0.5
+    done
+}
+refresh_dev() {   # DEV = the disk this slot's key designates NOW (names shuffle after a hub reset)
+    local h
+    scan_cands
+    h=$(key_hits "$KEY")
+    [ -n "$h" ] && [[ $h != *$'\n'* ]] || return 1
+    DEV=$h
+}
+dev_now()       { refresh_dev && echo "$DEV"; }
+card_present()  { refresh_dev && [ "$(size_of "$DEV")" -gt 0 ]; }
+card_still_in() { card_present && return 0; sleep 1; card_present; }    # two looks: a glitch is not a pull
+wait_pull()     { while card_still_in; do sleep 2; done; }
+refuse()        { set_state REFUSED "$1"; event "slot $SLOT: REFUSED — $1"; wait_pull; }
+capture_sectors() {   # what the capture reads, roughly: p1 + p2 raw, plus fsck/metadata
+    local a b
+    a=$(hw_sys "$1" "$(part_name "$1" 1)/size"); b=$(hw_sys "$1" "$(part_name "$1" 2)/size")
+    echo $(( (${a:-0} + ${b:-0}) * 11 / 10 ))
+}
+wait_pull_or_burn() {   # 0 = a burn go (b N at the prompt, or cmd-slot<N>), 1 = the card left
+    local n=0 c
+    while :; do
+        if [ -e "$RUN/cmd-slot$SLOT" ]; then
+            c=$(head -1 "$RUN/cmd-slot$SLOT" | tr -cd 'a-z'); rm -f "$RUN/cmd-slot$SLOT"
+            [ "$c" = burn ] && { REASON+="burned on Thomas's go (b $SLOT); "; return 0; }
+        fi
+        n=$((n + 1)); [ $((n % 4)) = 0 ] && { card_still_in || return 1; }
+        sleep 0.5
+    done
+}
+do_burn() {
+    local tw
+    refresh_dev || { BURN_RES=card-gone-wait-burn; return 1; }
+    while tw=$(serial_twins "$DEV") && [ -n "$tw" ]; do      # burn-batch targets by serial: it would refuse
+        set_state WAIT-BURN "reader serial $SERIAL also answers on $tw (another slot) — burn-batch would refuse; pull one"
+        card_still_in || { BURN_RES=card-gone-wait-burn; return 1; }
+        sleep 3
+    done
+    burn_card
+    [[ $BURN_RES == card-gone ]] && BURN_RES=card-gone-wait-burn
+    return 0
+}
+worker_term() {   # the card left mid-I/O (seen by this slot's watcher or by sdhub), or Thomas quit with [k]
+    trap - TERM INT HUP
+    watch_stop
+    local why at=$STAGE kept="" dest msg
+    why=$(cat "$RUN/slot$SLOT.kill" 2>/dev/null); why=${why:-killed}
+    hw_umount -q "$RUN/mnt-$ID/boot" "$RUN/mnt-$ID/root" "$RUN/mnt-$ID/data" 2>/dev/null \
+        || { [ -z "$SIM" ] && umount -l -q "$RUN/mnt-$ID"/{boot,root,data} 2>/dev/null; }
+    rm -f "$RUN/slot$SLOT.ask"
+    case "$at" in DONE|READ-DONE|KEPT|FAILED|REFUSED|ABORTED) exit 0 ;; esac    # idle, waiting for the pull
+    if [ "$FILED" = 0 ] && [ -d "$RUN/work-$ID" ] && [ -n "$(ls -A "$RUN/work-$ID" 2>/dev/null)" ]; then
+        dest=$DAY/cards/_aborted/$(tr -c 'A-Za-z0-9._~-' _ <<<"$LABEL" | sed 's/_$//')-slot$SLOT-$(date +%H%M%S)
+        mkdir -p "$DAY/cards/_aborted" && mv -T "$RUN/work-$ID" "$dest" \
+            && case "$at" in
+                   ASK-NUMBER|FILING) echo "STOPPED ($why) during $at at $(date -Is): the read is whole, it was never numbered nor filed" ;;
+                   *) echo "ABORTED ($why) during $at at $(date -Is): this read is INCOMPLETE" ;;
+               esac > "$dest/ABORTED.txt"
+        chown -R "$INVOKER": "$DAY/cards/_aborted" 2>/dev/null
+        kept="partial read kept in cards/_aborted/${dest##*/}"
+    elif [ "$FILED" = 1 ]; then
+        kept="read filed as $LABEL"
+    fi
+    if [ "$why" = pulled ]; then BURN_RES=card-gone-${at,,}; msg="card pulled during $at"
+    else BURN_RES=killed-${at,,}; msg="stopped ($why) during $at"; fi
+    case "$at" in BURN|VERIFY|P4|STAMP) msg+=" — the card is NOT a good card: read + burn it again" ;; esac
+    set_state ABORTED "$msg${kept:+ · $kept}"
+    event "slot $SLOT: ${LABEL} ABORTED — $msg"
+    exit 143
+}
+worker_exit() {
+    [ "$FILED" = 1 ] && [ "$LEDGERED" = 0 ] && ledger "$BURN_RES"
+    hw_umount -q "$RUN/mnt-$ID/boot" "$RUN/mnt-$ID/root" "$RUN/mnt-$ID/data" 2>/dev/null
+    rm -f "$RUN/slot$SLOT.ask" "$RUN/slot$SLOT.pid"
+}
+worker_main() {
+    SLOT=$1; KEY=$2; ID=slot$SLOT; TAB=S$SLOT; ST=$RUN/slot$SLOT.st
+    exec >>"$RUN/slot$SLOT.log" 2>&1 </dev/null
+    echo "$$ $(ps -o pgid= $$ | tr -d ' ')" > "$RUN/slot$SLOT.pid"
+    rm -f "$RUN/slot$SLOT.ask" "$RUN/answer-slot$SLOT" "$RUN/cmd-slot$SLOT" "$RUN/slot$SLOT.kill"
+    LABEL="-"; NUM=""; NUM_SRC=""; GUESS=""; NEWNAME=player-000; O=""; FILED=0; LEDGERED=0
+    BURN_RES=not-burned; VERDICT=""; REASON=""; L_FIELDS=""; READ_S=0; PROG=""; TEND=""; STAGE=IDENTIFY
+    T0=$(date +%s); SERIAL=""; DEV=""
+    SYSDISKS=$(hw_sysdisks | tr '\n' ' ')
+    trap worker_term TERM INT HUP
+    trap worker_exit EXIT
+    echo; echo "════ $(date '+%F %T') slot $SLOT ($KEY): card in"
+    set_state IDENTIFY "card in — settling"
+    sleep 2; hw_settle
+    refresh_dev || { set_state ABORTED "card gone before it could be read"; return; }
+    local d=$DEV sz go=0 rc
+    SERIAL=${P_SERIAL[$d]}
+    sz=$(size_of "$d")
+    echo "disk $(hw_dev "$d"), $((sz / 2097152)) GB, reader serial ${SERIAL:-none}, ${P_LABEL[$d]}"
+    [ "$sz" -gt 0 ] || { set_state ABORTED "card gone before it could be read"; return; }
+    [ "$sz" -le "$MAX_SECTORS" ] || { refuse "card of $((sz / 2097152)) GB > 256 GB: not an SD card — not touched"; return; }
+    reader_ok "$d" || { refuse "$GUARD_WHY"; return; }
+
+    PROG="$d:3:$(statf "$d" 3):$(capture_sectors "$d")"
+    read_card "$d"; rc=$?
+    PROG=""
+    [ "$rc" = 2 ] && { refuse "$REASON"; return; }
+    [ "$rc" = 3 ] && { echo pulled > "$RUN/slot$SLOT.kill"; worker_term; }
+    READ_S=$(( $(date +%s) - T0 ))
+    if ! card_still_in; then
+        BURN_RES=card-gone-before-burn
+        set_state ABORTED "card pulled before the burn — read filed as $LABEL"
+        event "slot $SLOT: $LABEL pulled before the burn (read filed)"; return
+    fi
+
+    if [ "$VERDICT" = HOLD ]; then
+        event "slot $SLOT: $LABEL HOLD — ${REASON%; }"
+        while :; do
+            set_state HOLD "${REASON%; }"
+            ask_post hold "HOLD ($LABEL) — [i] image the whole card first · [b] burn it now · [k] keep it, no burn · [r] re-read"
+            if ! ask_wait abort; then
+                BURN_RES=card-gone-hold
+                set_state ABORTED "pulled at HOLD — read filed as $LABEL, not burned"
+                event "slot $SLOT: $LABEL pulled at HOLD (read filed, not burned)"; return
+            fi
+            case "$REPLY" in
+                i)  image_card && REASON+="imaged → images/$LABEL.img; " ;;
+                b)  VERDICT=OK; REASON+="burned on Thomas's [b]; "; go=1; break ;;
+                k)  BURN_RES=kept; break ;;
+                r)  refresh_dev || continue
+                    rm -rf "$O" "$RUN/num-$LABEL"
+                    ( flock 6; sed -i "0,/^${NUM:-x}\$/{/^${NUM:-x}\$/d}" "$RUN/numbers.txt" 2>/dev/null ) 6>"$RUN/numbers.lock"
+                    FILED=0; PROG="$DEV:3:$(statf "$DEV" 3):$(capture_sectors "$DEV")"
+                    read_card "$DEV"; rc=$?; PROG=""
+                    [ "$rc" = 2 ] && { refuse "$REASON"; return; }
+                    [ "$rc" = 3 ] && { echo pulled > "$RUN/slot$SLOT.kill"; worker_term; }
+                    [ "$VERDICT" = OK ] && break ;;
+            esac
+        done
+    fi
+
+    if [ "$VERDICT" = OK ] && [ "$BURN_RES" = not-burned ]; then
+        if [ $go = 1 ] || [ -e "$RUN/autoburn" ]; then
+            do_burn
+        else
+            set_state READ-DONE "read on disk ($LABEL → $NEWNAME) — unplug · or b $SLOT = burn it now"
+            event "slot $SLOT: $LABEL read — unplug (autoburn off)"
+            if wait_pull_or_burn; then
+                do_burn
+            else
+                ledger "$BURN_RES"; return                   # read, not burned, card out: the slot's job is done
+            fi
+        fi
+    fi
+    ledger "$BURN_RES"
+    case "$BURN_RES" in
+        verified*)
+            local warn=""; [[ $BURN_RES == *" $NEWNAME" || $BURN_RES == *" generic" ]] || warn=" · NAME ${BURN_RES##* }!"
+            set_state DONE "$NEWNAME DONE — unplug → back into ITS Pi$warn"
+            event "slot $SLOT: $NEWNAME DONE — unplug ($LABEL, nº ${NUM:-?}, $BURN_RES)" ;;
+        kept)
+            set_state KEPT "$LABEL kept, not burned — unplug, keep it with its Pi (§B / §C)"
+            event "slot $SLOT: $LABEL KEPT — unplug" ;;
+        card-gone*)
+            set_state ABORTED "card pulled before its burn ($BURN_RES) — read filed as $LABEL"
+            event "slot $SLOT: $LABEL ABORTED ($BURN_RES)"; return ;;
+        *)
+            [ "$BURN_RES" = REFUSED ] && BURN_RES="REFUSED (${GUARD_WHY:-?})"
+            set_state FAILED "burn $BURN_RES — unplug, set it aside, tell Claude"
+            event "slot $SLOT: $LABEL FAILED ($BURN_RES)" ;;
+    esac
+    wait_pull
+}
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# LEARN — number the readers once, in the order Thomas puts a card in each
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+learn_main() {
+    local bak d m STOP=0 k
+    mkdir -p "$KIT"
+    SYSDISKS=$(hw_sysdisks | tr '\n' ' ')
+    load_slots
+    if [ "$APPEND" = 0 ] && [ -s "$SLOTS" ]; then
+        bak=$SLOTS.bak-$(date +%Y%m%d-%H%M%S); cp -p "$SLOTS" "$bak"; slots_header > "$SLOTS"; chown "$INVOKER": "$SLOTS" "$bak" 2>/dev/null
+        load_slots
+        echo "previous numbering kept in $bak"
+    fi
+    trap 'STOP=1' INT TERM
+    declare -A HAD=()
+    scan_cands
+    echo "sdhub learn — $(( ${#CANDS[@]} )) reader slot(s) attached now. Numbering starts at $(( $(slot_nums | tail -1) + 1 )) ."
+    for d in "${CANDS[@]}"; do
+        m=0; [ "$(size_of "$d")" -gt 0 ] && m=1; HAD[$d]=$m
+        printf '   %-8s %-40s %s\n' "$d" "${P_LABEL[$d]}" "$([ $m = 1 ] && echo 'holds a card: pull it first, it is skipped until then')"
+    done
+    echo "Put ONE card into each reader, in the order you want them numbered. Each one is announced: sticker it."
+    [ "$HEADLESS" = 1 ] && echo "(stops on Ctrl-C / TERM)" || echo "(q or Ctrl-C when done)"
+    while [ "$STOP" = 0 ]; do
+        scan_cands
+        for d in "${!HAD[@]}"; do [[ " ${CANDS[*]} " == *" $d "* ]] || HAD[$d]=0; done
+        for d in "${CANDS[@]}"; do
+            m=0; [ "$(size_of "$d")" -gt 0 ] && m=1
+            if [ $m = 1 ] && [ "${HAD[$d]:-0}" = 0 ]; then
+                k=$(key_of "$d")
+                if [ -n "${SLOT_BY_KEY[$k]:-}" ]; then
+                    echo "   $d is already slot ${SLOT_BY_KEY[$k]} ($k)"
+                else
+                    add_slot "$k" "${P_LABEL[$d]}"
+                    printf '\a\n   \033[1;42;30m  SLOT %s  \033[0m  %s  (%s) — sticker it « %s », pull the card\n\n' "$NEW_SLOT" "${P_LABEL[$d]}" "$k" "$NEW_SLOT"
+                fi
+            fi
+            HAD[$d]=$m
+        done
+        if [ "$HEADLESS" = 1 ]; then sleep 0.5
+        else IFS= read -rsn1 -t 0.5 k && [[ $k == [qQ] ]] && break; fi
+    done
+    echo; echo "slots.txt:"; grep -v '^#' "$SLOTS" 2>/dev/null | sed 's/^/   /'
+}
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# MAIN — the screen, the slots, the question queue
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+declare -A W_PID=() W_PGID=() W_START=() HOLDOFF=() GONE_N=() CLAIM_FD=() CLAIMED_BY=() PREV=() DISK_OF=() SLOT_OF=() WARNED=()
+IO_STAGES=" IDENTIFY CAPTURE IMAGING BURN VERIFY P4 STAMP "
+BURN_STAGES=" BURN VERIFY P4 STAMP "
+IDLE_STAGES=" DONE READ-DONE KEPT FAILED REFUSED ABORTED "
+
+worker_alive() {   # worker_alive <slot>: its worker process is still there (zombies and recycled pids are not)
+    local n=$1 pid=${W_PID[$1]:-} c
+    [ -n "$pid" ] || return 1
+    c=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")
+    [[ $c == *"__worker $n "* ]] && return 0
+    # just launched: between fork and exec it still looks like sdhub
+    [ -n "$c" ] && [ $(( $(date +%s) - ${W_START[$n]:-0} )) -lt 4 ] && return 0
+    return 1
+}
+read_st() {   # read_st <slot>: S_* from slot<N>.st
+    S_STAGE=""; S_LABEL=""; S_NUM=""; S_NSRC=""; S_GUESS=""; S_T0=""; S_TEND=""; S_PROG=""; S_NEW=""; S_MSG=""
+    [ -f "$RUN/slot$1.st" ] && IFS='|' read -r S_STAGE S_LABEL S_NUM S_NSRC S_GUESS S_T0 S_TEND S_PROG S_NEW S_MSG < "$RUN/slot$1.st"
+    return 0
+}
+write_st() {   # write_st <slot> <stage> <msg>: a line from sdhub itself (EMPTY, CRASHED, the placeholder)
+    printf '%s|%s||||%s|%s|||%s\n' "$2" "${4:--}" "$(date +%s)" "$([ "$2" = IDENTIFY ] || date +%s)" "$3" > "$RUN/slot$1.st.tmp" && mv -f "$RUN/slot$1.st.tmp" "$RUN/slot$1.st"
+}
+claim_slot() {   # hold station's claim lock on this reader, so a station tab never takes it (and vice versa)
+    local n=$1 d=$2 name fd
+    name=${P_SERIAL[$d]}
+    [ -n "$name" ] || return 0                       # station never claims a serial-less reader either
+    [ -n "${CLAIM_FD[$name]:-}" ] && return 0
+    exec {fd}>"$RUN/claim-$name.lock"
+    if flock -n "$fd"; then CLAIM_FD[$name]=$fd; CLAIMED_BY[$n]=""; return 0; fi
+    exec {fd}>&-
+    CLAIMED_BY[$n]=$(cat "$RUN/claim-$name.tab" 2>/dev/null); CLAIMED_BY[$n]=${CLAIMED_BY[$n]:-?}
+    return 1
+}
+start_worker() {
+    local n=$1 d=${DISK_OF[$1]} keep f
+    keep=${CLAIM_FD[${P_SERIAL[$d]:-none}]:-}
+    rm -f "$RUN/slot$n.ask" "$RUN/answer-slot$n" "$RUN/cmd-slot$n"
+    write_st "$n" IDENTIFY "card in — starting"
+    (
+        for f in "${CLAIM_FD[@]}" "$LOCKFD"; do [ "$f" = "$keep" ] || eval "exec $f>&-"; done
+        exec setsid bash "$SELF" ${SIM:+--sim "$SIM"} __worker "$n" "${SLOT_KEY[$n]}"
+    ) </dev/null >/dev/null 2>&1 &
+    W_PID[$n]=$!; W_PGID[$n]=$!; W_START[$n]=$(date +%s); HOLDOFF[$n]=1
+}
+kill_worker() {   # kill_worker <slot> <why>: the whole process group (dd, zstd, burn-batch…)
+    local n=$1
+    echo "$2" > "$RUN/slot$n.kill"
+    kill -TERM -- "-${W_PGID[$n]:-${W_PID[$n]}}" 2>/dev/null || kill -TERM "${W_PID[$n]}" 2>/dev/null
+}
+adopt_workers() {   # workers left running by a detached sdhub (or a closed terminal): watch them, never double them
+    local f n pid pgid
+    for f in "$RUN"/slot*.pid; do
+        [ -e "$f" ] || continue
+        n=${f##*/slot}; n=${n%.pid}
+        read -r pid pgid < "$f" || continue
+        W_PID[$n]=$pid; W_PGID[$n]=${pgid:-$pid}; W_START[$n]=0
+        if worker_alive "$n"; then HOLDOFF[$n]=1; event "slot $n: re-attached to its running worker (pid $pid)"
+        else unset "W_PID[$n]" "W_PGID[$n]"; rm -f "$f"; fi
+    done
+}
+
+map_slots() {   # CANDS → DISK_OF[slot]; a reader never seen before gets the next number, loudly
+    local d k n hits
+    DISK_OF=(); SLOT_OF=()
+    for d in "${CANDS[@]}"; do
+        n=""
+        for k in "path:${P_PATH[$d]:-dev-$d}" "sn:${P_SHORT[$d]}:${P_INST[$d]}" "sn:${P_SHORT[$d]}"; do
+            [ -n "${SLOT_BY_KEY[$k]:-}" ] || continue
+            hits=$(key_hits "$k")
+            if [ "$hits" != "$d" ]; then
+                [ -z "${WARNED[$k]:-}" ] && { WARNED[$k]=1; event "WARNING: key $k (slot ${SLOT_BY_KEY[$k]}) answers on several readers ($(echo $hits)) — its sticker cannot be trusted: sdhub learn"; }
+                continue
+            fi
+            n=${SLOT_BY_KEY[$k]}; break
+        done
+        if [ -z "$n" ]; then
+            add_slot "$(key_of "$d")" "${P_LABEL[$d]}"; n=$NEW_SLOT
+            event "NEW READER → SLOT $n: ${P_LABEL[$d]} ($d, ${SLOT_KEY[$n]}) — sticker it « $n »"
+            NEWREADER=1
+        fi
+        [ -n "${DISK_OF[$n]:-}" ] && continue
+        DISK_OF[$n]=$d; SLOT_OF[$d]=$n
+    done
+}
+
+slot_tick() {   # one slot, one look: start, watch, abort, release
+    local n=$1 d=${DISK_OF[$1]:-} medium=0 stage
+    read_st "$n"; stage=$S_STAGE
+    if [ -n "${W_PID[$n]:-}" ] && ! worker_alive "$n"; then
+        unset "W_PID[$n]" "W_PGID[$n]"
+        read_st "$n"; stage=$S_STAGE
+        if [[ $IDLE_STAGES != *" $stage "* ]] && [ "$stage" != EMPTY ]; then
+            write_st "$n" CRASHED "its worker died during $stage — see run/slot$n.log" "$S_LABEL"
+            event "slot $n: worker died during $stage — see run/slot$n.log"
+        fi
+    elif [ -n "${W_PID[$n]:-}" ] && [ "${W_PGID[$n]}" = "${W_PID[$n]}" ] && [ -f "$RUN/slot$n.pid" ]; then
+        read -r _ "W_PGID[$n]" < "$RUN/slot$n.pid" 2>/dev/null; W_PGID[$n]=${W_PGID[$n]:-${W_PID[$n]}}
+    fi
+    if [ -n "$d" ] && [ -z "${W_PID[$n]:-}" ]; then claim_slot "$n" "$d" || return 0; fi   # empty readers too
+    [ -n "$d" ] && [ "$(size_of "$d")" -gt 0 ] && medium=1
+    if [ "$medium" = 1 ]; then
+        GONE_N[$n]=0
+        [ -n "${W_PID[$n]:-}" ] && return 0
+        [ "${HOLDOFF[$n]:-0}" = 1 ] && return 0
+        start_worker "$n"
+        return 0
+    fi
+    GONE_N[$n]=$(( ${GONE_N[$n]:-0} + 1 ))
+    [ "${GONE_N[$n]}" -ge 2 ] || return 0                  # two looks: a glitch is not a pull
+    if [ -n "${W_PID[$n]:-}" ]; then
+        if [[ $IO_STAGES == *" $stage "* ]] && [ ! -e "$RUN/slot$n.kill" ]; then
+            kill_worker "$n" pulled
+        fi
+        return 0                                           # a waiting worker sees the pull itself
+    fi
+    HOLDOFF[$n]=0
+    case "$stage" in
+        ""|EMPTY|ABORTED|CRASHED) ;;
+        *) write_st "$n" EMPTY ""; rm -f "$RUN/state-slot$n" "$RUN/slot$n.kill" ;;
+    esac
+}
+
+burns_busy() {   # burn tokens held right now, by sdhub slots and station tabs alike
+    local i b=0
+    for i in $(seq 1 "$CAP"); do flock -n "$RUN/burn-slot-$i.lock" true 2>/dev/null || b=$((b + 1)); done
+    echo "$b"
+}
+img_sha_state() {   # the image against IMG_SHA, checked once per image file in the background
+    [ -n "${IMG_SHA:-}" ] || { echo "no IMG_SHA"; return; }
+    local tag; tag="$IMG $(stat -c '%s %Y' "$IMG" 2>/dev/null)"
+    if [ -f "$RUN/sdhub-imgsha" ] && [ "$(head -1 "$RUN/sdhub-imgsha")" = "$tag" ]; then
+        [ "$(sed -n 2p "$RUN/sdhub-imgsha")" = "$IMG_SHA" ] && echo "sha ok" || echo "SHA MISMATCH"
+        return
+    fi
+    if [ -z "${SHA_PID:-}" ] || ! kill -0 "$SHA_PID" 2>/dev/null; then
+        ( s=$(sha256sum "$IMG" 2>/dev/null | cut -c1-64); printf '%s\n%s\n' "$tag" "$s" > "$RUN/sdhub-imgsha.tmp" && mv -f "$RUN/sdhub-imgsha.tmp" "$RUN/sdhub-imgsha" ) </dev/null >/dev/null 2>&1 &
+        SHA_PID=$!
+    fi
+    echo "sha checking"
+}
+
+# ── the question queue ───────────────────────────────────────────────────────────────────────
+questions() {   # Q_SLOTS (oldest first) + Q_TEXT/Q_DEF/Q_KIND per slot, from the live workers' ask files
+    local f n ts kind def q line
+    Q_SLOTS=(); declare -gA Q_TEXT=() Q_DEF=() Q_KIND=()
+    while read -r ts n; do
+        [ -n "$n" ] || continue
+        IFS='|' read -r ts kind def q < "$RUN/slot$n.ask" 2>/dev/null || continue
+        Q_SLOTS+=("$n"); Q_TEXT[$n]=$q; Q_DEF[$n]=$def; Q_KIND[$n]=$kind
+    done < <(for f in "$RUN"/slot*.ask; do
+                 [ -e "$f" ] || continue
+                 n=${f##*/slot}; n=${n%.ask}
+                 [ -n "${W_PID[$n]:-}" ] || continue
+                 [ -e "$RUN/answer-slot$n" ] && continue        # answered early: the worker collects it after the read
+                 IFS='|' read -r line _ < "$f" 2>/dev/null && echo "$line $n"
+             done | sort -n)
+}
+answer_slot() {   # answer_slot <slot> <text>
+    printf '%s\n' "$2" > "$RUN/.answer-slot$1.tmp" && mv -f "$RUN/.answer-slot$1.tmp" "$RUN/answer-slot$1"
+}
+
+submit() {   # one line typed at the prompt
+    local line n a
+    line=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$1")
+    if [ "$QUIT_ASK" = 1 ]; then
+        case "$line" in
+            k|K) do_quit kill ;;
+            d|D) do_quit detach ;;
+            *)   QUIT_ASK=0; NOTE="quit cancelled" ;;
+        esac
+        return
+    fi
+    case "$line" in
+        q|quit|exit) quit_request; return ;;
+        '?'|help)    HELP=$((1 - HELP)); return ;;
+    esac
+    if [[ $line =~ ^(b|burn)[[:space:]]+([0-9]+)$ ]]; then
+        n=${BASH_REMATCH[2]}; read_st "$n"
+        if [ "$S_STAGE" = READ-DONE ] && [ -n "${W_PID[$n]:-}" ]; then echo burn > "$RUN/cmd-slot$n"; NOTE="slot $n: burn go sent"
+        else NOTE="slot $n is not a read card waiting for a burn go (it is ${S_STAGE:-empty})"; fi
+        return
+    fi
+    if [[ $line =~ ^go[[:space:]]+([0-9]+)$ ]]; then
+        n=${BASH_REMATCH[1]}
+        if [ -n "${W_PID[$n]:-}" ]; then NOTE="slot $n is already being worked"
+        else HOLDOFF[$n]=0; GONE_N[$n]=0; NOTE="slot $n: go"; fi
+        return
+    fi
+    if [[ $line =~ ^([0-9]+):(.*)$ ]]; then
+        n=${BASH_REMATCH[1]}; a=${BASH_REMATCH[2]}
+        if [ -e "$RUN/slot$n.ask" ]; then answer_slot "$n" "$a"; NOTE="slot $n ← '$a'"; else NOTE="slot $n has no question"; fi
+        return
+    fi
+    if [ ${#Q_SLOTS[@]} -gt 0 ]; then
+        n=${Q_SLOTS[0]}
+        answer_slot "$n" "$line"; NOTE="slot $n ← '${line:-Enter}'"
+    elif [ -n "$line" ]; then
+        NOTE="no question is waiting ('?' = help)"
+    fi
+}
+quit_request() {
+    local n burning="" busy=""
+    for n in "${!W_PID[@]}"; do
+        worker_alive "$n" || continue
+        read_st "$n"
+        if [[ $BURN_STAGES == *" $S_STAGE "* ]]; then burning+="$n "
+        elif [[ $IDLE_STAGES != *" $S_STAGE "* ]]; then busy+="$n "; fi
+    done
+    if [ -z "$burning$busy" ]; then do_quit kill; return; fi
+    QUIT_TEXT="QUIT? "
+    [ -n "$burning" ] && QUIT_TEXT+="BURNING: slot $(echo $burning | sed 's/ /, /g') · "
+    [ -n "$busy" ] && QUIT_TEXT+="busy: slot $(echo $busy | sed 's/ /, /g') · "
+    QUIT_TEXT+="k = kill them and quit$([ -n "$burning" ] && echo ' (burning cards: burn again)') · d = detach (they finish; sdhub re-attaches) · Enter = stay"
+    QUIT_ASK=1
+}
+do_quit() {
+    local n t=0
+    if [ "$1" = kill ]; then
+        for n in "${!W_PID[@]}"; do worker_alive "$n" && kill_worker "$n" quit; done
+        while [ $t -lt 20 ]; do
+            local left=0
+            for n in "${!W_PID[@]}"; do worker_alive "$n" && left=1; done
+            [ $left = 0 ] && break
+            sleep 0.25; t=$((t + 1))
+        done
+        event "sdhub quit"
+    else
+        event "sdhub detached — $(for n in "${!W_PID[@]}"; do worker_alive "$n" && printf 'slot %s ' "$n"; done)carry on; run sdhub again to re-attach"
+        DETACHED=1
+    fi
+    exit 0
+}
+
+# ── the screen ───────────────────────────────────────────────────────────────────────────────
+C_DIM=$'\e[2m'; C_Y=$'\e[1;33m'; C_G=$'\e[1;32m'; C_R=$'\e[1;31m'; C_C=$'\e[36m'; C_CB=$'\e[1;36m'; C_M=$'\e[35m'; C_N=$'\e[0m'; C_B=$'\e[1m'
+fmt_dur() { local s=$1; if [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60)); else printf '%dm%02ds' $((s / 60)) $((s % 60)); fi; }
+pct_of() {   # pct_of <disk:field:base:total> -> "NN" (capped 99) or ""
+    local pd pf pb pt cur
+    IFS=: read -r pd pf pb pt <<<"$1"
+    [ -n "$pt" ] && [ "$pt" -gt 0 ] 2>/dev/null || return 0
+    cur=$(statf "$pd" "$pf"); [ -n "$cur" ] || return 0
+    cur=$(( (cur - pb) * 100 / pt )); [ $cur -lt 0 ] && cur=0; [ $cur -gt 99 ] && cur=99
+    echo "$cur"
+}
+slot_row() {   # slot_row <slot> -> ROW (plain text) + ROWC (its colour) + ROWSTAGE
+    local n=$1 d=${DISK_OF[$1]:-} card no stage prog="" el="" msg pct now=$2
+    read_st "$n"
+    stage=${S_STAGE:-EMPTY}; msg=$S_MSG
+    if [ -z "$d" ] && [ -z "${W_PID[$n]:-}" ]; then
+        stage=ABSENT; msg="reader not attached — ${SLOT_LBL[$n]:-} (${SLOT_KEY[$n]})"
+    elif [ -n "${CLAIMED_BY[$n]:-}" ] && [ -z "${W_PID[$n]:-}" ]; then
+        stage=STATION; msg="a station tab (${CLAIMED_BY[$n]}) owns this reader"
+    elif [ "$stage" = EMPTY ] || { [ -z "$S_STAGE" ] && [ -z "${W_PID[$n]:-}" ]; }; then
+        stage=EMPTY; msg="${SLOT_LBL[$n]:-}"
+        [ -n "$d" ] && [ "$(size_of "$d")" -gt 0 ] && [ "${HOLDOFF[$n]:-0}" = 1 ] && { stage=STALE; msg="a card was in before sdhub started — pull it, or: go $n"; }
+    elif [ -z "${W_PID[$n]:-}" ] && [ -n "$d" ] && [ "$(size_of "$d")" -gt 0 ] && [ "${HOLDOFF[$n]:-0}" = 1 ] \
+         && [[ $IDLE_STAGES != *" $stage "* ]]; then
+        msg="was $stage when sdhub (re)started — pull it, or: go $n"; stage=STALE
+    fi
+    if [[ " ABORTED CRASHED " == *" $stage "* ]] && [ -z "${W_PID[$n]:-}" ] && [ -n "$d" ] && [ "$(size_of "$d")" -gt 0 ]; then
+        msg+=" — card still in: pull it, or go $n to read it again"
+    fi
+    card=${S_LABEL:--}; [ "$card" = - ] && card=""
+    [ -n "$card" ] && [ -n "$S_NEW" ] && [ "$S_NEW" != player-000 ] && [ "$S_NEW" != "$card" ] && card="$card -> $S_NEW"
+    if [ -n "$S_NUM" ]; then no=$S_NUM
+    elif [ "$S_NSRC" = pending ]; then no="${S_GUESS}?"
+    else no=""; fi
+    case "$stage" in ABSENT|STATION|EMPTY) card=""; no="" ;; esac
+    if [ -n "$S_PROG" ] && [[ $IO_STAGES == *" $stage "* ]]; then
+        pct=$(pct_of "$S_PROG")
+        if [ -n "$pct" ]; then
+            local fill=$((pct / 10)) bar dots
+            printf -v bar '%*s' "$fill" ''; bar=${bar// /#}
+            printf -v dots '%*s' $((10 - fill)) ''; dots=${dots// /.}
+            printf -v prog '[%s%s] %2d%%' "$bar" "$dots" "$pct"
+        fi
+    fi
+    if [ -n "$S_T0" ] && [[ " ABSENT STATION EMPTY " != *" $stage "* ]]; then el=$(fmt_dur $(( ${S_TEND:-$now} - S_T0 ))); fi
+    if [ -e "$RUN/slot$n.ask" ] && [ -n "${W_PID[$n]:-}" ]; then
+        if [ -e "$RUN/answer-slot$n" ]; then msg="[answered: $(head -1 "$RUN/answer-slot$n" 2>/dev/null)] $msg"
+        elif [[ " ASK-NUMBER HOLD " != *" $stage "* ]]; then msg="[number asked below] $msg"; fi
+    fi
+    case "$stage" in
+        ABSENT|STATION|EMPTY) printf -v ROW '%3s  %-10.10s %s' "$n" "$stage" "$msg" ;;
+        *) printf -v ROW '%3s  %-10.10s %-26.26s %-4.4s %-16.16s %6s  %s' "$n" "$stage" "$card" "$no" "$prog" "$el" "$msg" ;;
+    esac
+    case "$stage" in
+        ABSENT|EMPTY)           ROWC=$C_DIM ;;
+        STATION)                ROWC=$C_M ;;
+        ASK-NUMBER|HOLD|STALE)  ROWC=$C_Y ;;
+        DONE)                   ROWC=$C_G; [[ $msg == *NAME* ]] && ROWC=$C_R ;;
+        READ-DONE)              ROWC=$C_CB ;;
+        KEPT)                   ROWC=$C_Y ;;
+        FAILED|REFUSED|ABORTED|CRASHED) ROWC=$C_R ;;
+        WAIT-BURN|BURN|VERIFY|P4|STAMP) ROWC=$C_C ;;
+        *)                      ROWC="" ;;
+    esac
+    ROWSTAGE=$stage
+}
+term_size() { local s; s=$(stty size 2>/dev/null) || s="24 80"; ROWS=${s% *}; COLS=${s#* }; [ "$COLS" -ge 40 ] 2>/dev/null || COLS=80; }
+render() {
+    local out="" line n now el rows_left k ab="OFF" sha busy hl i q
+    now=$(date +%s)
+    [ "$RESIZED" = 1 ] && { term_size; out+=$'\e[2J'; RESIZED=0; }
+    [ -e "$RUN/autoburn" ] && ab="ON"
+    sha=$(img_sha_state); busy=$(burns_busy)
+    USED=0
+    put() { local s=${2:0:$COLS}; out+="$1$s$C_N"$'\e[K\n'; USED=$((USED + 1)); }
+    out+=$'\e[?25l\e[H'
+    put "$C_B" "SD hub · $(basename "$DAY") · $(basename "$IMG" .img) ($sha) · burns $busy/$CAP · autoburn $ab$([ -n "$SIM" ] && echo ' · SIM') · $(date +%T)"
+    [[ $sha == *MISMATCH* ]] && put "$C_R" "  the image does not match IMG_SHA in postop.conf — check before burning"
+    put "$C_DIM" "slot stage      card                       no.  progress          time   state"
+    for n in $(slot_nums); do
+        slot_row "$n" "$now"; put "$ROWC" "$ROW"
+    done
+    put "" ""
+    rows_left=$(( ROWS - USED - 1 ))
+    if [ "$HELP" = 1 ]; then
+        while IFS= read -r line; do [ $rows_left -gt 0 ] || break; put "$C_DIM" "$line"; rows_left=$((rows_left - 1)); done <<'EOF'
+  <answer>      answers the question on the prompt line (Enter = its [default])
+  N:<answer>    answers slot N's question     ·  b N   burn slot N's READ card now (autoburn off)
+  go N          work slot N's card (one that was in before sdhub started)  ·  q / Ctrl-C  quit
+  Claude relays: echo 68 > RUN/answer-slotN  ·  echo burn > RUN/cmd-slotN  ·  autoburn = touch RUN/autoburn
+  Slot numbers = the stickers (KIT/slots.txt); renumber with: sudo ~/postop/kit/sdhub learn
+EOF
+    fi
+    if [ $rows_left -gt 0 ]; then
+        while IFS= read -r line; do
+            case "$line" in *DONE*) put "$C_G" "$line" ;; *ABORTED*|*FAILED*|*REFUSED*|*WARNING*|*died*) put "$C_R" "$line" ;;
+                            *NEW\ READER*|*HOLD*) put "$C_Y" "$line" ;; *) put "$C_DIM" "$line" ;; esac
+        done < <(tail -n "$rows_left" "$EVENTS" 2>/dev/null)
+    fi
+    # the prompt line: the question (cut at its end if it must be), then what is being typed, always whole
+    local more="" room
+    if [ "$QUIT_ASK" = 1 ]; then
+        q=$QUIT_TEXT; hl=$C_R
+    elif [ ${#Q_SLOTS[@]} -gt 0 ]; then
+        n=${Q_SLOTS[0]}; read_st "$n"
+        q="slot $n (card ${S_LABEL:--}): ${Q_TEXT[$n]}"
+        [ ${#Q_SLOTS[@]} -gt 1 ] && more=" (+ slot $(printf '%s ' "${Q_SLOTS[@]:1}" | sed 's/ $//;s/ /, /g') waiting)"
+        hl=$C_Y
+    else
+        q=${NOTE:-}; hl=""
+    fi
+    q+=$more
+    room=$(( COLS - ${#BUF} - 4 )); [ $room -lt 10 ] && room=10
+    [ ${#q} -gt $room ] && q="${q:0:$((room - 1))}~"
+    q="${q:+$q }> $BUF"
+    [ ${#q} -gt $((COLS - 1)) ] && q="<${q: -$((COLS - 2))}"
+    out+="$hl$q$C_N"$'\e[K\e[J\e[?25h'
+    printf '%s' "$out"
+}
+
+main_run() {
+    if [ -z "$SIM" ] && [ "$(id -u)" != 0 ]; then echo "sdhub needs root, one prompt for the whole bench: sudo $SELF"; exit 1; fi
+    mkdir -p "$RUN" "$DAY/cards" "$DAY/images"
+    chown "$INVOKER": "$DAY" "$RUN" "$DAY/cards" "$DAY/images" 2>/dev/null
+    exec {LOCKFD}>"$RUN/sdhub.lock"
+    flock -n "$LOCKFD" || { echo "sdhub already runs for $DAY (another terminal)"; exit 1; }
+    SYSDISKS=$(hw_sysdisks | tr '\n' ' ')
+    touch "$EVENTS"; chown "$INVOKER": "$EVENTS" 2>/dev/null
+    event "sdhub started$([ -n "$SIM" ] && echo " (SIM $SIM)") — autoburn $([ -e "$RUN/autoburn" ] && echo ON || echo OFF), CAP $CAP, image $(basename "$IMG")"
+    if [ -f "$SELF_DIR/station" ] && [ "$(sha256sum < "$SELF_DIR/station" | cut -c1-64)" != "$LIB_STATION_CUT" ]; then
+        event "WARNING: station changed since lib-station.sh was cut from it — a fix there is not in sdhub yet"
+    fi
+    load_slots
+    [ ${#SLOT_KEY[@]} -eq 0 ] && event "no slots.txt yet: readers get numbers as sdhub sees them — better: sdhub learn, then stickers"
+    adopt_workers
+    # cards already in at start: worked only if this slot has no history (else: `go N`)
+    scan_cands; map_slots
+    local n d
+    for n in "${!DISK_OF[@]}"; do
+        d=${DISK_OF[$n]}
+        [ -n "${W_PID[$n]:-}" ] && continue
+        read_st "$n"
+        if [ "$(size_of "$d")" -gt 0 ] && [ -n "$S_STAGE" ] && [ "$S_STAGE" != EMPTY ]; then HOLDOFF[$n]=1; fi
+    done
+    QUIT_ASK=0; HELP=0; BUF=""; NOTE=""; RESIZED=1; DETACHED=0; INT_HIT=0
+    local last_tick=0 k now prevq="" q t
+    if [ "$HEADLESS" = 1 ]; then
+        trap 'DETACHED=1; event "sdhub (headless) stopped — workers carry on"; exit 0' INT TERM HUP
+        local seen; seen=$(wc -l < "$EVENTS")
+        while :; do
+            scan_cands; map_slots
+            for n in $(slot_nums); do slot_tick "$n"; done
+            for n in $(slot_nums); do
+                read_st "$n"
+                [ "${PREV[$n]:-}" != "$S_STAGE" ] && { echo "$(date +%T) slot $n: ${PREV[$n]:-·} → $S_STAGE  $S_LABEL ${S_MSG:0:90}"; PREV[$n]=$S_STAGE; }
+            done
+            t=$(wc -l < "$EVENTS"); [ "$t" -gt "$seen" ] && { tail -n $((t - seen)) "$EVENTS" | sed 's/^/  event /'; seen=$t; }
+            sleep 0.5
+        done
+    fi
+    STTY_SAVE=$(stty -g)
+    trap 'stty "$STTY_SAVE" 2>/dev/null; printf "\e[?25h\e[?1049l"; [ "$DETACHED" = 1 ] && echo "sdhub detached: the busy slots finish on their own — run sdhub again to re-attach."' EXIT
+    trap 'INT_HIT=1' INT
+    trap 'DETACHED=1; exit 0' HUP TERM
+    trap 'RESIZED=1' WINCH
+    printf '\e[?1049h'
+    stty -echo -icanon
+    term_size
+    while :; do
+        now=$(date +%s)
+        if [ "$now" != "$last_tick" ]; then
+            last_tick=$now
+            NEWREADER=0
+            scan_cands; map_slots
+            for n in $(slot_nums); do
+                slot_tick "$n"
+                read_st "$n"
+                if [ "${PREV[$n]:-}" != "$S_STAGE" ]; then
+                    case "$S_STAGE" in DONE|READ-DONE|ABORTED|FAILED|REFUSED|HOLD|CRASHED) printf '\a' ;; esac
+                    PREV[$n]=$S_STAGE
+                fi
+            done
+            [ "$NEWREADER" = 1 ] && printf '\a\a'
+            questions
+            q="${Q_SLOTS[*]:-}"; [ "$q" != "$prevq" ] && [ -n "$q" ] && [ "${#q}" -ge "${#prevq}" ] && printf '\a'; prevq=$q
+            render
+        fi
+        if [ "$INT_HIT" = 1 ]; then INT_HIT=0; BUF=""; quit_request; render; fi
+        if IFS= read -rsn1 -t 0.25 k; then
+            case "$k" in
+                $'\e')        read -rsn5 -t 0.01 _ ;;
+                $'\x7f'|$'\b') BUF=${BUF%?} ;;
+                $'\x15')      BUF="" ;;
+                $'\x0c')      RESIZED=1 ;;
+                "")           submit "$BUF"; BUF=""; questions ;;
+                *)            [[ $k == [[:print:]] ]] && BUF+=$k ;;
+            esac
+            render
+        fi
+    done
+}
+
+case "$MODE" in
+    worker) worker_main "${W_ARGS[@]}" ;;
+    learn)  learn_main ;;
+    run)    main_run ;;
+esac
