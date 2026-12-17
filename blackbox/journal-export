@@ -38,6 +38,8 @@
 #   journal-export              the hourly run (timer)
 #   journal-export --now [WHY]  anomaly dump (blackbox)
 #   journal-export bb-only      archive the blackbox line only
+#   journal-export stop         at shutdown (journal-export-stop.service): the hourly run's two parts,
+#                               gated by `diag armed --peek` — a clean reboot no longer loses the hour
 #   journal-export status       one line: where it writes, what it wrote today, diag
 set -u
 DATA=${JOURNAL_EXPORT_DATA:-/data}
@@ -174,6 +176,14 @@ case "${1:-}" in
     armed --peek || exit 0
     lock || exit 0
     bb_archive; exit 0 ;;
+  stop)
+    # shutdown: what the RAM journal and the live line hold since the last hourly run (pi-tools#t-077).
+    # --peek: a reboot is not a powered hour, the countdown stays the timer's.
+    armed --peek || exit 0
+    lock || exit 0
+    bb_archive
+    journal_part
+    exit 0 ;;
 esac
 
 armed || exit 0        # consumes one armed hour; disarmed = NOTHING is written (Thomas, 29/09)

@@ -1,0 +1,19 @@
+[Unit]
+Description=journal-export at shutdown: the trail since the last hourly run, before a clean reboot drops the RAM journal
+ConditionPathIsDirectory=/data
+# A clean reboot used to lose up to an hour: journald and blackbox's live line are in RAM, and the
+# hourly run is the only thing that reaches the card (17/12 post-op bench, pi-tools#t-077). Units stop
+# in the reverse of their start order, so ordered After= journald and /data this one's ExecStop runs
+# while both are still up. Same gate as the hourly run, inside the script: disarmed = nothing written.
+After=systemd-journald.service local-fs.target
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/journal-export stop
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target

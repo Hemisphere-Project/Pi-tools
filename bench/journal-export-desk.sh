@@ -1,7 +1,7 @@
 #!/bin/bash
 # Desk test for blackbox/journal-export v4 and blackbox's v3d guards (pi-tools#t-053) — no Pi, no card.
 #   bash bench/journal-export-desk.sh
-# A (any user): journal-export against a stub journalctl that SELECTS entries the way systemd 241 does
+# A (any user): journal-export (hourly, --now, and the shutdown `stop`) against a stub journalctl that SELECTS entries the way systemd 241 does
 #   (RastaOS 7.3; journalctl.c at v241: the seek block, then the show loop that stops at n_shown ==
 #   arg_lines — so after a cursor `-n N` keeps the OLDEST N), with the real `diag` and the real
 #   `flightbox` on a plain-file ring.
@@ -217,6 +217,16 @@ check "the 3 entries reach /data on the next run" 'tail -n 3 "$F" | grep -q "ent
 
 echo "== A14. status: one line — where, what today, diag"
 check "status names today's count, the cap and diag" 'je status | grep -q "written $TODAY [0-9]* *(cap 24 MB).*flightbox: none" && je status | grep -q "diag: armed"'
+
+echo "== A15. stop (shutdown, pi-tools#t-077): armed, the hour since the last run reaches the card; no hour counted"
+h0=$(cat "$DIAG_STATE"); add 4; echo "bb line5 before reboot" >> "$BLACKBOX_LOG"
+je stop
+check "the 4 new entries exported" 'tail -n 4 "$F" | grep -q "entry $SEQ$" && [ "$(cat "$CUR")" = "s=$SEQ" ]'
+check "the live line archived" 'grep -q "bb line5 before reboot" "$BLACKBOX_ARCHIVE"'
+check "no armed hour consumed (--peek)" '[ "$(cat "$DIAG_STATE")" = "$h0" ]'
+PATH="$T/bin:$P0" diag disarm >/dev/null; s0=$(stat -c %s "$F"); add 2; echo "bb line6" >> "$BLACKBOX_LOG"
+je stop
+check "disarmed: stop writes nothing" '[ "$(stat -c %s "$F")" = "$s0" ] && ! grep -q "bb line6" "$BLACKBOX_ARCHIVE"'
 
 echo "== A16. blackbox hotspot counters (pi-tools#t-077): hostapd's lines and apfix's, read apart"
 # journald ANDs matches on different fields: this stub selects nothing for `-u X -t Y` together

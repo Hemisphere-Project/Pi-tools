@@ -21,7 +21,10 @@ ran ungated and the `diag` countdown never moved. `journal-export` streams throu
 of a bash variable (one OOM-killed the garden's W1 after a seek storm). Per hourly run it exports
 the newest 15 000 entries and 4 MB at most, and 24 MB a day at most, counted from what it wrote
 itself, not from a file it inherited. Dumps are capped at 1 MB. The cursor and the day count live
-in `/run` and go with the RAM journal at a reboot. Fallback files are pruned, but never today's.
+in `/run` and go with the RAM journal at a reboot. At a clean shutdown,
+`journal-export-stop.service` runs the same two parts once more (`journal-export stop`, same gate,
+no armed hour counted), so a reboot no longer loses the hour since the last run (pi-tools#t-077,
+7.5.1); a power cut still costs up to that hour. Fallback files are pruned, but never today's.
 On systemd 241, `journalctl --after-cursor -n N` keeps the *oldest* N entries, so a run that hits
 the cap re-reads the journal's tail. Two guards on `blackbox` for writers nobody has met yet:
 every minute, at ≥ 90 % of `/tmp`, each regular file over 20 MB is truncated and logged
