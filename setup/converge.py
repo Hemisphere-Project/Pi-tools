@@ -8,9 +8,14 @@ a module the box did not have — adding one is setup.sh's job — and never one
 run: module.ini `platforms` decides, so an N100 kmini on NastaOS skips the RPi-only modules.
 
 Which modules the box has:
-  * every module named in the module receipts (/etc/pi-tools-modules.txt, pi-tools#t-047), and
-  * every standard module with at least one of its declared bins/units present on the box.
-A script module (install.sh) that left no receipt is invisible to both, so it is reported
+  * every module named in the module receipts (/etc/pi-tools-modules.txt, pi-tools#t-047),
+  * every standard module with at least one of its declared bins/units present on the box, and
+  * every script module with at least one of its OWN units present in /etc/systemd/system: the
+    *.service / *.timer files in its directory, which its install.sh links there under the same
+    name. That is the card upgraded in place from a pre-receipt image (bench-02, the 7.0 fleet,
+    pi-tools#t-084): its script modules left no receipt, and without this their COPIED files
+    (/usr/local/sbin/linkwatch, apfix, usbfix) kept the old code after every move.
+A script module with neither a receipt nor one of its units on the box is reported
 `unrecorded` — never guessed, never run.
 
 What each one gets:
@@ -87,6 +92,14 @@ def declared(ini):
     return paths
 
 
+def own_units(name):
+    """The box paths of the units a script module ships in its directory (install.sh links each
+    one into /etc/systemd/system under its own name): its install trace when it left no receipt."""
+    module_dir = os.path.join(PITOOLS_DIR, name)
+    return [f'/etc/systemd/system/{u}' for u in sorted(os.listdir(module_dir))
+            if u.endswith(('.service', '.timer'))]
+
+
 def upgrade_script(ini):
     """The module's own re-runnable script (`[install] upgrade`), or ''."""
     return ini.get('install', 'upgrade', fallback='').strip()
@@ -106,18 +119,23 @@ def plan(platform, manifest):
         script = ini.getboolean('install', 'script', fallback=False)
         paths = declared(ini)
         present = [p for p in paths if os.path.lexists(box(p))]
-        if name not in have and not present:
-            if script:
+        traced = ''
+        if script and name not in have and not present:
+            if any(os.path.lexists(box(p)) for p in own_units(name)):
+                traced = ' (no receipt: its units are on the box)'
+            else:
                 rows.append((name, 'unrecorded', 'script module, no receipt — not run'))
+                continue
+        elif name not in have and not present:
             continue                                  # not on this box: setup.sh's job
         if not on_platform(ini, platform):
             rows.append((name, 'skip', f'not for {platform}'))
         elif script and upgrade_script(ini):
-            rows.append((name, 'upgrade', f'{upgrade_script(ini)} --converging'))
+            rows.append((name, 'upgrade', f'{upgrade_script(ini)} --converging{traced}'))
         elif script and ini.getboolean('install', 'rerun', fallback=False):
-            rows.append((name, 'script', 'install.sh again'))
+            rows.append((name, 'script', f'install.sh again{traced}'))
         elif script:
-            rows.append((name, 'held', 'install.sh not rerun-safe, no upgrade script — not run'))
+            rows.append((name, 'held', f'install.sh not rerun-safe, no upgrade script — not run{traced}'))
         elif len(present) == len(paths) and paths:
             rows.append((name, 'linked', 'symlinks already carry the new code'))
         else:

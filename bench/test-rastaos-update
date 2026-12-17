@@ -138,7 +138,10 @@ mod webconf  pi,x86 $'[files]\nbins = webconf\nservices = webconf.service'
 mod synczinc pi,x86 $'[files]\nbins = synczinc newbin'
 mod xrun     pi,x86 $'[files]\nbins = xrun'
 mod audiohub pi     $'[files]\nbins = audiohub'
+mod apfix    pi     $'[install]\nscript = yes\nrerun = yes'
 touch "$R/usr/local/bin/webconf" "$R/etc/systemd/system/webconf.service" "$R/usr/local/bin/synczinc" "$R/usr/local/bin/audiohub"
+# A script module's own units, linked under their own names: apfix's is on the box, linkwatch's not.
+touch "$P/apfix/apfix.timer" "$P/linkwatch/linkwatch.timer" "$R/etc/systemd/system/apfix.timer"
 printf 'rorw abc 2026-11-13T00:00 x\nusbfix def 2026-11-13T00:00 x\nsplash 0 2026-11-13T00:00 x\ntailscale 0 2026-11-13T00:00 x\n' > "$R/etc/pi-tools-modules.txt"
 cp_plan() { PITOOLS_ROOT="$R" python3 "$P/setup/converge.py" --plan --platform "$1"; }
 cp_plan pi > "$T/plan-pi"; cp_plan x86 > "$T/plan-x86"
@@ -149,6 +152,8 @@ check "pi: own upgrade script wins over rerun" row pi  upgrade rorw
 check "  and is told --converging (no rw bracket)" grep -qE '^upgrade +rorw +upgrade\.sh --converging$' "$T/plan-pi"
 check "pi: recorded RPi-only script re-runs"  row pi  script usbfix
 check "pi: unrecorded script is reported"     row pi  unrecorded linkwatch
+check "pi: no receipt but its unit on the box re-runs" row pi script apfix
+check "  and the row says why" grep -qE '^script +apfix +install\.sh again \(no receipt: its units are on the box\)$' "$T/plan-pi"
 check "pi: fully linked module untouched"     row pi  linked webconf
 check "pi: partly linked module reinstalls"   row pi  install synczinc
 check "pi: module not on the box is absent"   bash -c "! grep -q xrun '$T/plan-pi'"
@@ -157,8 +162,12 @@ check "x86: RPi-only linked module skipped"   row x86 skip audiohub
 check "x86: dual-platform script still runs"  row x86 script splash
 check "x86: unmarked script still held"       row x86 held tailscale
 check "x86: own upgrade script runs"          row x86 upgrade rorw
+check "x86: traced RPi-only script skipped"   row x86 skip apfix
 rm "$R/etc/pi-tools-modules.txt"; cp_plan pi > "$T/plan-pi"
-check "no receipts file: script modules unrecorded, never run" bash -c "! grep -q '^script' '$T/plan-pi'"
+check "no receipts file: only a script module whose unit is on the box runs" \
+    bash -c "[ \"\$(grep '^script' '$T/plan-pi' | awk '{print \$2}')\" = apfix ]"
+check "  the others unrecorded, never run" \
+    bash -c "grep -qE '^unrecorded +usbfix ' '$T/plan-pi' && grep -qE '^unrecorded +splash ' '$T/plan-pi'"
 
 
 # 12. the REAL module set (pi-tools#t-057 slice 3): a box carrying every script module re-applies
@@ -172,12 +181,24 @@ real pi > "$T/plan-real-pi" && real x86 > "$T/plan-real-x86"
 check "real set, pi: only tailscale held" \
     bash -c "[ \"\$(grep '^held' '$T/plan-real-pi' | awk '{print \$2}')\" = tailscale ]"
 check "real set, pi: rorw re-applied by upgrade.sh" grep -qE '^upgrade +rorw +upgrade\.sh --converging$' "$T/plan-real-pi"
-check "real set, pi: the 7 rerun-safe installers re-run" \
-    bash -c "[ \"\$(grep -c '^script' '$T/plan-real-pi')\" = 7 ]"
-check "real set, x86: the 5 RPi-only script modules skipped" \
-    bash -c "[ \"\$(grep -c '^skip' '$T/plan-real-x86')\" = 5 ]"
+check "real set, pi: the 8 rerun-safe installers re-run" \
+    bash -c "[ \"\$(grep -c '^script' '$T/plan-real-pi')\" = 8 ]"
+check "real set, x86: the 6 RPi-only script modules skipped" \
+    bash -c "[ \"\$(grep -c '^skip' '$T/plan-real-x86')\" = 6 ]"
 check "real set, x86: audiohub + splash re-run, rorw upgraded" \
     bash -c "grep -qE '^script +audiohub ' '$T/plan-real-x86' && grep -qE '^script +splash ' '$T/plan-real-x86' && grep -qE '^upgrade +rorw ' '$T/plan-real-x86'"
+
+# pi-tools#t-084: the same set on a card upgraded in place from a pre-receipt image (bench-02, the
+# 7.0 fleet) — no receipts file, only each script module's own units linked in /etc/systemd/system.
+# It must converge exactly as the card with receipts does, or its copied files keep the old code.
+R3="$T/root3"; mkdir -p "$R3/etc/systemd/system"
+for m in $(grep -l '^script *= *yes' "$here"/*/module.ini | xargs -n1 dirname | xargs -n1 basename); do
+    for u in "$here/$m"/*.service "$here/$m"/*.timer; do [ -e "$u" ] && touch "$R3/etc/systemd/system/$(basename "$u")"; done
+done
+PITOOLS_ROOT="$R3" python3 "$here/setup/converge.py" --plan --platform pi > "$T/plan-pre-pi"
+check "pre-receipt card, pi: every script module planned as with receipts" \
+    bash -c "diff <(awk '{print \$1, \$2}' '$T/plan-real-pi') <(awk '{print \$1, \$2}' '$T/plan-pre-pi')"
+check "  none unrecorded" bash -c "! grep -q '^unrecorded' '$T/plan-pre-pi'"
 
 # 12. a read-only root: the fetch needs `rw` too (bench-01, 14/11: run 1 died on .git/FETCH_HEAD,
 #     "Read-only file system", before it moved anything). rw/ro/findmnt stubbed: .git is writable

@@ -664,7 +664,9 @@ paths, with `/etc` and `/run` redirected. It does not prove `rw`/`ro` on a real
 read-only root, nor anything on hardware — that is the bench proof on bench-01 (pi-tools#t-057).
 
 After a move the updater runs `setup/converge.py` from the new checkout: the box's OWN modules
-(named in `/etc/pi-tools-modules.txt`, or with a declared bin/unit present), never one it did not
+(named in `/etc/pi-tools-modules.txt`, or with a declared bin/unit present, or — a script module on
+a card upgraded in place from a pre-receipt image, pi-tools#t-084 — one of the units in its own
+directory linked in `/etc/systemd/system`), never one it did not
 have, never one its platform cannot run (`platforms = pi` is skipped on an N100). A fully linked
 standard module needs nothing (its symlinks already carry the new code); a partly linked one is
 reinstalled. A script module runs its own `[install] upgrade` script when it declares one (with
