@@ -27,4 +27,7 @@ The SYNC channel is the alias ending the sync SSID (`ssid=synclink-<channel>`, w
 empty field reads and saves as `1`, the templates' channel — `ssid=synclink-` is never written —
 and anything but letters, digits and `_` is refused with the profile left as it is.
 
+A Save's log lines (the journal, which blackbox exports off the card) never carry a password: a
+field marked `secret: true` (the Admin-wifi password) or named like one shows as `<redacted>`.
+
 Desk proof: `bench/webconf-desk.sh`.

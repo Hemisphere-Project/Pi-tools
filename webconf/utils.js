@@ -101,8 +101,26 @@ function uncommentLine(find, file) {
     }
 }
 
+// A Save's values as a log line may show them. webconf logs to the journal, and blackbox exports
+// the journal off the card: a field whose element says `secret: true`, or whose name reads like a
+// password, shows as <redacted>. `settings` is webconf's panel list ("<section>.<element>" keys).
+const SECRET_NAME = /pass|psk|secret|token/i;
+function isSecret(key, settings) {
+    const [section, element] = String(key).split('.');
+    const panel = settings && settings[parseInt(section)];
+    const el = panel && panel.elements && panel.elements[element];
+    return !!(el && el.secret) || SECRET_NAME.test(element === undefined ? key : element);
+}
+function redact(values, settings) {
+    const out = {};
+    for (const [k, v] of Object.entries(values || {})) out[k] = isSecret(k, settings) ? '<redacted>' : v;
+    return out;
+}
+
 module.exports = {
     exec,
+    isSecret,
+    redact,
     getAllIp,
     getLine,
     replaceLine,

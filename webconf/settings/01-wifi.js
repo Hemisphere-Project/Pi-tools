@@ -13,6 +13,7 @@ if (fs.existsSync(hotspotFile)) {
     settings.elements['wifipass'] = {
         label: 'Admin-wifi password',
         field: 'text|15',
+        secret: true,               // never in a log line (utils.redact)
         legend: '8 char. minimum',
         value: () => { const l = getLine('psk=', hotspotFile); return l ? l.split('=')[1].split('#')[0].trim() : ''; },
         apply: (value) => replaceLine('psk=', 'psk=' + value.trim(), hotspotFile)

@@ -6,7 +6,7 @@ const path = require('path');
 const os = require('os');
 const { Bonjour } = require('bonjour-service');
 const bonjour = new Bonjour();
-const { exec, bootPath } = require('./utils');
+const { exec, bootPath, isSecret, redact } = require('./utils');
 const { startDisco } = require('./disco');
 const netapply = require('./netapply');
 
@@ -53,7 +53,7 @@ class Server {
                     for (const [key, value] of Object.entries(values)) {
                         let [section, element] = key.split('.');
                         section = parseInt(section);
-                        console.log('section:', section, 'element:', element, 'value:', value);
+                        console.log('section:', section, 'element:', element, 'value:', isSecret(key, this.settings) ? '<redacted>' : value);
                         if (section in this.settings && element in this.settings[section].elements)
                             if (typeof this.settings[section].elements[element].apply === 'function') {
                                 this.settings[section].elements[element].apply(value);
@@ -73,7 +73,7 @@ class Server {
                 netapply.apply(before, netapply.snapshot(wifiDir), { reboot: !!values.reboot });
                 this.refresh();
                 socket.emit('settings', this.getSettings());
-                console.log('updated: ', values);
+                console.log('updated: ', redact(values, this.settings));   // never a password in the journal
                 if (values.reboot) {
                     exec('reboot');
                 }

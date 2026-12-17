@@ -13,6 +13,8 @@
 #   L  the sync channel: empty reads and saves as 1, `ssid=synclink-` is never written (the eth0
 #      card switched to a wlan0 role wrote it), a non-channel is refused, a profile already on the
 #      channel is not rewritten
+#   M  a Save's log lines never carry a password: the hotspot PSK field is marked secret, and both
+#      lines that print what the page sent go through utils.redact
 #
 # Proves the RULES, not NetworkManager: that NM 1.14 deactivates a removed profile without an
 # autoconnect block and autoconnects the next one is a reading of its source (nm-policy.c), and
@@ -199,6 +201,28 @@ c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabl
 check('L7 ssid=synclink- reads 1', c.s.elements.syncchannel.value() === '1');
 hush(); pageSave(c, {}); talk();
 check('L7 ... and a Save writes synclink-1', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-1');
+
+// M1. redact: the element's `secret` flag, or a password-like name, masks the value; the rest stays
+const { redact, isSecret } = require(path.join(root, 'webconf', 'utils.js'));
+const panels = [{ elements: { hostname: {} } }, { elements: { wifipass: { secret: true }, 'wlan-off': {} } }];
+const sent = { reboot: false, '0.hostname': 'player-07', '1.wifipass': 'hunter22', '1.wlan-off': '0', '3.syncchannel': '2' };
+const logged = redact(sent, panels);
+check('M1 1.wifipass -> <redacted>, the other fields as sent',
+      logged['1.wifipass'] === '<redacted>' && logged['0.hostname'] === 'player-07' && logged['1.wlan-off'] === '0'
+      && logged['3.syncchannel'] === '2' && logged.reboot === false && !JSON.stringify(logged).includes('hunter22'));
+check('M1 the values sent are not changed', sent['1.wifipass'] === 'hunter22');
+check('M1 a password-like name is masked with no flag (a panel added later)',
+      isSecret('5.adminpass', []) && isSecret('2.psk', null) && !isSecret('3.syncchannel', []));
+// M2. the real WIFI panel marks its password field secret
+c = card({ ['wint-hotspot' + E]: '[connection]\nid=wint-hotspot\n[wifi-security]\npsk=hunter22\n' });
+fs.copyFileSync(path.join(root, 'webconf', 'settings', '01-wifi.js'), path.join(c.t, 'webconf', 'settings', '01-wifi.js'));
+const wifi = require(path.join(c.t, 'webconf', 'settings', '01-wifi.js'));
+check('M2 01-wifi.js: wifipass is secret', wifi.elements.wifipass && wifi.elements.wifipass.secret === true);
+// M3. webconf.js: every log line that prints what the page sent goes through the redaction
+const wc = fs.readFileSync(path.join(root, 'webconf', 'webconf.js'), 'utf8').split('\n').filter(l => /console\.log/.test(l));
+check('M3 `updated:` logs redact(values), the per-field line masks a secret',
+      wc.some(l => /'updated: ', redact\(values/.test(l)) && wc.some(l => /'value:', isSecret\(key/.test(l))
+      && !wc.some(l => /[(,]\s*values\s*\)/.test(l) || /'value:', value\)/.test(l)));
 
 console.log(`${ok} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 JS
