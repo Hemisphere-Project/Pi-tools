@@ -22,8 +22,9 @@
 #
 # v3 (2026-09-24): the boot pass and the late timer are both boot-gated — a TV cycled hours
 # into the day (venue power-down, a set woken from standby) is still unreached. The watch pass
-# polls the same `present()` check v2 uses (not a `tvservice -M` hotplug listener: v2's field
-# walk proved `-n` sees a screen leave) and re-asserts only on a nodevice -> device transition,
+# polls the same `present()` check the other passes use (not a `tvservice -M` hotplug listener: v2's field
+# walk read `-n` as seeing a screen leave; 17/12 proved it a cached name, see present()) and
+# re-asserts only on a nodevice -> device transition,
 # never on player start: it MUST NOT inherit the late pass's `systemctl try-restart`, which is
 # right seconds after boot and wrong at 3 pm on a card nobody is standing next to. `tvservice -e`
 # itself power-cycles the output, which can look like its own transition, so a watch pass never
@@ -50,7 +51,13 @@ case "$g" in 1) G=CEA ;; 2) G=DMT ;; *) echo "hdmi-rehandshake: no explicit hdmi
 [ -n "$m" ] || { echo "hdmi-rehandshake: hdmi_group without hdmi_mode, nothing to do"; exit 0; }
 d=$(grep -m1 '^hdmi_drive=' "$CFG" | cut -d= -f2); [ "$d" = 1 ] && D=DVI || D=HDMI
 command -v tvservice >/dev/null || { echo "hdmi-rehandshake: no tvservice (KMS stack?), nothing to do"; exit 0; }
-present() { tvservice -n 2>&1 | grep -q 'device_name='; }
+# A display is present when its EDID can be read NOW. `tvservice -n` is not that test: it answers
+# with the name the firmware cached at boot, so a screen unplugged at noon still reads present and a
+# returning one is never a transition (player-066 + ViewSonic VA2261, 17/12: cable out 2 min,
+# `-n` still named it while `tvservice -d` said "Nothing written!"; cable back, 256 bytes —
+# pi-tools#t-077). `-d` reads the EDID live over DDC; it touches neither the link nor the picture.
+EDID_TMP=/run/hdmi-rehandshake.edid
+present() { rm -f "$EDID_TMP"; tvservice -d "$EDID_TMP" >/dev/null 2>&1; [ -s "$EDID_TMP" ]; }
 assert_mode() {
   echo "hdmi-rehandshake: tvservice -e \"$G $m $D\" ($(tvservice -n 2>&1 | tr -d '\n'))"
   tvservice -e "$G $m $D"
