@@ -24,7 +24,11 @@ mkdir -p "$DIR"; DIR=$(readlink -f "$DIR")
 shift 2
 
 # ── fixtures ─────────────────────────────────────────────────────────────────────────────────
-mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync noptb broken nogit prehead]
+# the image's release receipt (setup/rastaos-update's KEY=value lines) — and the same tag reached
+# another way, updated in place: an identical receipt is what « burned from this image » means
+SIM_REL=$'RASTAOS_TAG=rastaos-7.5-sim\nPITOOLS_COMMIT=5151515151515151515151515151515151515151\nUPDATED_AT=2026-12-16T18:04:11+01:00\nSOURCE=bundle:sim\nPREVIOUS=rastaos-7.4\nMODULES=none'
+SIM_REL_INPLACE=${SIM_REL/UPDATED_AT=2026-12-16T18:04:11+01:00/UPDATED_AT=2026-12-02T09:12:40+01:00}
+mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync noptb broken nogit prehead]  ($MK_REL: the receipt)
     local t=$1 host=$2 sn=$3 ver=$4; shift 4
     local flags=" $* "
     mkdir -p "$t"/{boot/wifi,root/etc,root/opt/Pi-tools,root/usr/local/bin,data/media,data/var/log}
@@ -35,6 +39,7 @@ mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync n
     echo "[connection]" > "$t/boot/wifi/eth0-dhcp.nmconnection"
     [[ $flags == *" sync "* ]] && echo "[connection]" > "$t/boot/wifi/wint-sync-AP.nmconnection"
     echo "$host" > "$t/root/etc/hostname"
+    [ -n "${MK_REL:-}" ] && printf '%s\n' "$MK_REL" > "$t/root/etc/rastaos-release"
     echo "pi-tools sim" > "$t/root/opt/Pi-tools/README"
     echo "#!/bin/sh" > "$t/root/usr/local/bin/hello"
     if [[ $flags != *" nogit "* ]]; then
@@ -56,6 +61,20 @@ mkparts() {   # mkparts <fixture dir>: p1 raw bytes, p2/p3 real ext4 images buil
     head -c 1048576 /dev/urandom > "$f/p1.img"
     if [ -d "$f/tree/root" ]; then mkfs.ext4 -q -F -E root_owner="$(id -u):$(id -g)" -d "$f/tree/root" "$f/p2.img" 8M >/dev/null 2>&1 || head -c 8388608 /dev/zero > "$f/p2.img"; fi
     if [ -d "$f/tree/data" ]; then mkfs.ext4 -q -F -E root_owner="$(id -u):$(id -g)" -d "$f/tree/data" "$f/p3.img" 4M >/dev/null 2>&1 || head -c 4194304 /dev/zero > "$f/p3.img"; fi
+}
+mkimg() {     # mkimg <dir> <out>: p1/p2/p3.img laid out behind a real dos partition table, as a card image is
+    local d=$1 out=$2 s=2048 i n spec=""
+    for i in 1 2 3; do
+        n=$(( $(stat -c %s "$d/p$i.img") / 512 ))
+        spec+="start=$s, size=$n, type=$([ $i = 1 ] && echo c || echo 83)"$'\n'; s=$(( s + n ))
+    done
+    rm -f "$out"; truncate -s $(( s * 512 )) "$out"
+    printf 'label: dos\n%s' "$spec" | sfdisk -q "$out" >/dev/null 2>&1 || die "sfdisk could not lay out $out"
+    s=2048
+    for i in 1 2 3; do
+        dd if="$d/p$i.img" of="$out" bs=512 seek=$s conv=notrunc status=none
+        s=$(( s + $(stat -c %s "$d/p$i.img") / 512 ))
+    done
 }
 mkfix() {     # mkfix <name> <hostname> <starter-name> <version> [sectors] [flags...]
     local name=$1 host=$2 sn=$3 ver=$4 size=${5:-62333952}; shift 5 2>/dev/null || shift $#
@@ -129,10 +148,10 @@ cmd_init() {
     [ -e "$DIR/.sdhub-sim" ] || [ -z "$(ls -A "$DIR" 2>/dev/null)" ] || die "$DIR is not empty and not a sim dir"
     rm -rf "${DIR:?}"/*; mkdir -p "$DIR"/{kit,day,bin,image,fixtures,media,dev,tree,udev,sys/block}
     touch "$DIR/.sdhub-sim" "$DIR/mounts"
-    # the image: a fresh 7.5 card (player-000), as the real one
-    mktrees "$DIR/image/tree" player-000 player-000 7.5
+    # the image: a fresh 7.5 card (player-000) with its release receipt, partitioned as the real one
+    MK_REL=$SIM_REL mktrees "$DIR/image/tree" player-000 player-000 7.5
     ( cd "$DIR/image" && mkdir -p f && mv tree f/tree && mkparts "$DIR/image/f" && mv f/tree tree && mv f/p*.img . && rmdir f )
-    cat "$DIR/image/p1.img" "$DIR/image/p2.img" "$DIR/image/p3.img" > "$DIR/image/RastaOS-sim.img"
+    mkimg "$DIR/image" "$DIR/image/RastaOS-sim.img"
     write_burner
     cat > "$DIR/kit/postop.conf" <<EOF
 # sim postop.conf (sdhub-sim init)
@@ -167,6 +186,9 @@ EOF
     mkfix kxkm-34       kxkm-34       kxkm-34       7.0
     mkfix broken        B1            B1            7.0 62333952 broken
     mkfix big           W9            W9            7.0 1171875000
+    # burned from the image, then named on p1 (the 066/073 re-burn, 17/12) · same tag, updated in place
+    MK_REL=$SIM_REL         mkfix burned-066   player-000    player-066    7.5
+    MK_REL=$SIM_REL_INPLACE mkfix inplace-073  player-073    player-073    7.5
     # the rollback test (#t-087): two cards of the 28/09 set, one off it — all with a sync role, none with the backup
     mkfix rbset-41      rbset-41      rbset-41      7.0 62333952 sync noptb
     mkfix rbset-42      rbset-42      rbset-42      7.0 62333952 sync noptb prehead
@@ -422,13 +444,13 @@ cmd_test() {
     cmd_remove sdb; cmd_remove sdf
     wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
 
-    echo "== N: the rollback test is scoped to the 28/09 set (#t-087): on it + its head → HOLD; off it, or another head → read"
+    echo "== O: the rollback test is scoped to the 28/09 set (#t-087): on it + its head → HOLD; off it, or another head → read"
     cmd_insert sdb rbset-41; cmd_insert sdd rboff-44; cmd_insert sde rbset-42
     wait_for 40 "slot 1 HOLD" is_stage 1 HOLD
-    check "N: a set player on the install's head, no backup → HOLD rollback" grep -q 'rollback signature' "$(R)/slot1.st"
+    check "O: a set player on the install's head, no backup → HOLD rollback" grep -q 'rollback signature' "$(R)/slot1.st"
     wait_for 40 "slot 4 READ-DONE" is_stage 4 READ-DONE; wait_for 40 "slot 5 READ-DONE" is_stage 5 READ-DONE
-    check "N: off the set (sync role, no backup) → read, not held" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot4.st')\" = READ-DONE ] && ! grep -q 'rollback' '$DIR/day/cards/rboff-44/summary.txt'"
-    check "N: on the set, another head → read, the summary says why" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot5.st')\" = READ-DONE ] && grep -q 'not on it, not a hold' '$DIR/day/cards/rbset-42/summary.txt'"
+    check "O: off the set (sync role, no backup) → read, not held" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot4.st')\" = READ-DONE ] && ! grep -q 'rollback' '$DIR/day/cards/rboff-44/summary.txt'"
+    check "O: on the set, another head → read, the summary says why" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot5.st')\" = READ-DONE ] && grep -q 'not on it, not a hold' '$DIR/day/cards/rbset-42/summary.txt'"
     answer 1 k
     wait_for 10 "slot 1 KEPT" is_stage 1 KEPT
     cmd_remove sdb; cmd_remove sdd; cmd_remove sde
@@ -463,6 +485,25 @@ cmd_test() {
     check "L: re-attached, not doubled"                  reattached_once 1
     wait_for 90 "slot 1 DONE" is_stage 1 DONE
     check "L: the burn finished → DONE"                  is_stage 1 DONE
+    cmd_remove sdb
+    wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
+
+    echo "== N: autoburn ON — a card already burned from this image and named goes back in (066 and 073, 17/12)"
+    check "N: sdhub read the image's receipt at start"   grep -q 'image receipt rastaos-7.5-sim: ' "$(R)/sdhub-events.log"
+    local nb; nb=$(grep -c ' start ' "$DIR/burns.log")
+    cmd_insert sdb burned-066
+    wait_for 30 "slot 1 HOLD" is_stage 1 HOLD
+    check "N: held although named player-066"            bash -c "grep -q 'already carries this image (receipt rastaos-7.5-sim' '$(R)/slot1.st' && grep -q '|hold|' '$(R)/slot1.ask'"
+    check "N: nothing burned while it is held"           [ "$(grep -c ' start ' "$DIR/burns.log")" = "$nb" ]
+    check "N: the summary says why"                      grep -q "release receipt: rastaos-7.5-sim — identical to the image's" "$DIR/day/cards/player-066/summary.txt"
+    answer 1 k
+    wait_for 10 "slot 1 KEPT" is_stage 1 KEPT
+    check "N: [k] → KEPT, ledger HOLD + kept"            grep -q ',player-066,66,player-066,.*,HOLD,.*,kept,' "$DIR/day/ledger.csv"
+    cmd_remove sdb
+    wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
+    cmd_insert sdb inplace-073
+    wait_for 60 "slot 1 DONE" is_stage 1 DONE
+    check "N: same tag updated in place (another receipt) → not held, burned" grep -q ',player-073,73,player-073,.*,OK,.*,verified+p4 player-073,' "$DIR/day/ledger.csv"
     cmd_remove sdb
     wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
     main_stop

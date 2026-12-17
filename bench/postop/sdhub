@@ -5,7 +5,8 @@
 #   insert → IDENTIFY (name, number guess) → CAPTURE (station's §A read: raw p1/p2 zst, boot files,
 #   root stat, media LIST only, git state + local commits as patches, /data without media)
 #   → the number is asked only when the name does not say it (the question goes out during the
-#   capture; answer it whenever) → HOLD rules as in station (KEEP list, fresh 7.5, I/O errors…)
+#   capture; answer it whenever) → HOLD rules as in station (KEEP list, fresh 7.5, I/O errors…),
+#   plus a card that already carries the image: its /etc/rastaos-release = the image's, any name
 #   → BURN + VERIFY + p4 (Pi-tools burn-batch) only when $RUN/autoburn exists, ≤ CAP burns at
 #   once across every slot AND any station tab still running (the same burn-slot lock files)
 #   → « slot N: player-NNN DONE — unplug ».  Autoburn OFF: « READ — unplug » (or `b N` burns it).
@@ -859,6 +860,9 @@ main_run() {
     SYSDISKS=$(hw_sysdisks | tr '\n' ' ')
     touch "$EVENTS"; chown "$INVOKER": "$EVENTS" 2>/dev/null
     event "sdhub started$([ -n "$SIM" ] && echo " (SIM $SIM)") — autoburn $([ -e "$RUN/autoburn" ] && echo ON || echo OFF), CAP $CAP, image $(basename "$IMG")"
+    local rel; rel=$(img_receipt "$IMG" | sed -n 's/^RASTAOS_TAG=//p' | head -1)
+    if [ -n "$rel" ]; then event "image receipt $rel: a card carrying the same receipt is HELD, never burned again"
+    else event "WARNING: no release receipt read from the image (partx + debugfs) — a card already burned from it is held only while it is still called player-000"; fi
     if [ -f "$SELF_DIR/station" ] && [ "$(sha256sum < "$SELF_DIR/station" | cut -c1-64)" != "$LIB_STATION_CUT" ]; then
         event "WARNING: station changed since lib-station.sh was cut from it — a fix there is not in sdhub yet"
     fi

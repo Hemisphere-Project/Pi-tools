@@ -15,6 +15,9 @@
 #   · a card mounted outside the desktop's automount places is refused, never unmounted
 #   · burn: progress from the kernel's per-disk counters + burn-batch's phase lines
 #   · write_guard runs before every raw write
+#   · HOLD also a card whose /etc/rastaos-release is the image's, whatever its name (pi-tools#t-086:
+#     on 17/12 a card already burned and named — 066, 073 — went back in with autoburn on and was
+#     burned again; station's rule only saw a fresh 7.5 card still called player-000)
 #
 # The caller provides: KIT DAY RUN INVOKER IMG BURN CAP KEEP (ROLLBACK_SET ROLLBACK_HEADS, may be empty) STORE MEDIA_RE CONF LEDGER LEDGER_HEAD
 #   SLOT ID TAB SERIAL T0 READ_S, and the functions set_state, ask_post, ask_wait, dev_now,
@@ -44,6 +47,22 @@ hw_sysdisks()  {   # the disks holding this machine's own filesystems: never a s
         s=${s%%\[*}
         [ -b "$s" ] && lsblk -nslo NAME,TYPE "$s" 2>/dev/null | awk '$2=="disk"{print $1}'
     done | sort -u
+}
+
+# ── the image's release receipt (a file, not a device: the same code runs under --sim) ────────
+image_receipt() {   # image_receipt <image file>: /etc/rastaos-release on its p2, read in place — no mount, no root
+    local s
+    s=$(partx -g -o START -n 2 "$1" 2>/dev/null | tr -d ' ')
+    [[ $s =~ ^[0-9]+$ ]] || return 1
+    debugfs -R 'cat /etc/rastaos-release' "$1?offset=$(( s * 512 ))" 2>/dev/null
+}
+img_receipt() {     # img_receipt <image file>: the same, read once per image file (path, size, mtime) for every slot
+    local c=$RUN/img-receipt tag
+    tag="$1 $(stat -c '%s %Y' "$1" 2>/dev/null)"
+    if [ "$(head -1 "$c" 2>/dev/null)" != "$tag" ]; then
+        { echo "$tag"; image_receipt "$1"; } > "$c.$$" && mv -f "$c.$$" "$c"
+    fi
+    tail -n +2 "$c" 2>/dev/null
 }
 
 # ── a disk's identity ─────────────────────────────────────────────────────────────────────────
@@ -233,6 +252,7 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
     SN=$(sed -n 's/^[[:space:]]*hostrename@\([^[:space:]#]*\).*/\1/p' "$M/boot/starter.txt" 2>/dev/null | head -1 | tr -cd 'A-Za-z0-9._-')
     VER=$(head -1 "$M/boot/VERSION" 2>/dev/null | awk '{print $1}' | tr -cd 'A-Za-z0-9._-')
     ROLE=$(ls "$M/boot/wifi" 2>/dev/null | grep -- '-sync-' | sed 's/\.nmconnection$//' | tr '\n' ' ' | sed 's/ $//')
+    REL=$(cat "$M/root/etc/rastaos-release" 2>/dev/null)
     LABEL=${SN:-${HOST:-card-$(date +%H%M%S)}}
     number_early                                   # sdhub: identified — the number question goes out now
     set_state CAPTURE "boot partition"
@@ -303,6 +323,11 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
     PTB=$([ -d "$M/data/pt-backup-2026-09-28" ] && echo present || { [ $dd = y ] && echo ABSENT || echo '?'; })
     DIAG=$(cat "$M/data/var/diag-armed" 2>/dev/null || echo absent)
     TRAIL=$(ls "$M/data/var/log/journal-export" 2>/dev/null | sed -n '$p')
+    # the receipt, the WHOLE file: a burn is a byte copy, so a card burned from this image carries the
+    # image's receipt to the second (UPDATED_AT); one updated in place to the same tag does not
+    REL_TAG=$(sed -n 's/^RASTAOS_TAG=//p' <<<"$REL" | head -1)
+    REL_IMG=$(img_receipt "$(. "$CONF" 2>/dev/null; echo "$IMG")")   # the image burn_card will write (CONF read live, as there)
+    REL_SAME=0; [ -n "$REL" ] && [ "$REL" = "$REL_IMG" ] && REL_SAME=1
     SBD=$W
     sbval() { grep -E "^$2:" "$SBD/sb-p$1.txt" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//'; }
     fsx()   { sed -n 's/^e2fsck-exit=//p' "$SBD/fsck-p$1.txt" 2>/dev/null; }
@@ -319,6 +344,7 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
         echo "media (listed, NOT copied): $MEDIA_N file(s) in /data/media, set $MEDIA_SET$([ -s "$W/root-media-list.txt" ] && echo " · $(wc -l < "$W/root-media-list.txt") media file(s) on the rootfs, see root-media-list.txt")"
         echo "local commits never pushed: $(cd "$W" && ls git-*.local-commits.txt 2>/dev/null | sed 's/git-//;s/\.local-commits\.txt//' | tr '\n' ' ')"
         echo "kernel: $IOERR I/O error line(s) during the read$( [ -s "$W/kernel.txt" ] && echo " — see kernel.txt")"
+        echo "release receipt: ${REL_TAG:-$([ -n "$REL" ] && echo 'no tag' || echo none)}$([ "$REL_SAME" = 1 ] && echo " — identical to the image's: burned from it already")"
     } > "$W/summary.txt"
 
     # ── verdict ──
@@ -330,7 +356,11 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
         else REASON+=$RB_NOTE; fi
     fi
     [ -n "$ROLE" ] && [ $dd = y ] && [ "$MEDIA_N" = 0 ] && { VERDICT=HOLD; REASON+="sync player with no media; "; }
-    case "$VER" in 7.5*) [ -z "$SN" ] || [ "$SN" = player-000 ] && { VERDICT=HOLD; REASON+="already a fresh 7.5 card — done before?; "; } ;; esac
+    if [ "$REL_SAME" = 1 ]; then   # whatever its name: a burned card is renamed on p1 (066, 073 on 17/12)
+        VERDICT=HOLD; REASON+="already carries this image (receipt ${REL_TAG:-?} = the image's) — burned before? [k] leaves it as is; "
+    else
+        case "$VER" in 7.5*) [ -z "$SN" ] || [ "$SN" = player-000 ] && { VERDICT=HOLD; REASON+="already a fresh 7.5 card — done before?; "; } ;; esac
+    fi
     is_keep "$LABEL" "$HOST" "$SN"         && { VERDICT=HOLD; REASON+="§B bench player (KEEP list) — boot it on its old card first, or [b] to skip §B; "; }
     for p in 2 3; do [ "$(fsx $p)" = "" ] || [ "$(fsx $p)" -lt 4 ] || REASON+="(p$p e2fsck exit $(fsx $p): errors recorded, not a hold) "; done
     echo "verdict: $VERDICT  ${REASON}" >> "$W/summary.txt"
