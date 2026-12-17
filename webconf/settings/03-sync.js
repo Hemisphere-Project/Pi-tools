@@ -34,6 +34,14 @@ function rolesFor(iface, mode) {
     }
     return null;
 }
+// True when /boot/wifi already carries exactly the sync markers `roles` asks for, and every
+// profile of `roles`.
+const markerNames = ['eth0-sync-AP', 'eth0-sync-STA', 'wlan0-sync-AP', 'wlan0-sync-STA'];
+function sameRole(roles) {
+    const has = (r) => fs.existsSync(path.join(wifiDir, r + '.nmconnection'));
+    return roles.every(has)
+        && markerNames.every(m => has(m) === roles.includes(m));
+}
 const wlan0Files = [
     path.join(wifiDir, 'wlan0-sync-AP.nmconnection'),
     path.join(wifiDir, 'wlan0-sync-STA.nmconnection'),
@@ -74,6 +82,11 @@ settings.elements['syncmode'] = {
             console.error('[sync] no SYNC interface given — /boot/wifi left as it is');
             return;
         }
+        // The page sends every field at every Save. A Save that asks for the role the card
+        // already has (same sync markers, every profile the role needs there) touches nothing:
+        // re-stamping it from the templates reverted any tuned profile and made setnet and NM
+        // re-apply it, on a Save that changed nothing.
+        if (sameRole(roles)) return;
         // Resolve every template BEFORE removing anything: a missing one leaves
         // the card's profiles untouched instead of leaving it with none.
         const sources = roles.map(template);

@@ -6,8 +6,9 @@ const path = require('path');
 const os = require('os');
 const { Bonjour } = require('bonjour-service');
 const bonjour = new Bonjour();
-const { exec } = require('./utils');
+const { exec, bootPath } = require('./utils');
 const { startDisco } = require('./disco');
+const netapply = require('./netapply');
 
 const app = express();
 const server = http.createServer(app);
@@ -45,6 +46,8 @@ class Server {
             });
 
             socket.on('update', (values) => {
+                const wifiDir = bootPath('wifi');
+                const before = netapply.snapshot(wifiDir);
                 try {
                     exec('rw');
                     for (const [key, value] of Object.entries(values)) {
@@ -61,7 +64,13 @@ class Server {
                 } finally {
                     exec('ro');
                 }
-                exec('nmcli c d eth0');
+                // Make live only what this Save changed (netapply.js). This used to end on
+                // `nmcli c d eth0`, from when setnet only added profiles: take eth0 down so NM
+                // re-picks its profile after a role switch. No profile is named `eth0`, so it
+                // failed on every card; had it matched, a connection downed by hand stays
+                // blocked from autoconnect until a reboot. setnet's authoritative store now does
+                // the switch (the old role's profile leaves, NM drops it and autoconnects).
+                netapply.apply(before, netapply.snapshot(wifiDir), { reboot: !!values.reboot });
                 this.refresh();
                 socket.emit('settings', this.getSettings());
                 console.log('updated: ', values);
