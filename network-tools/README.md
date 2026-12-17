@@ -86,6 +86,31 @@ that carried real passwords left `profiles/` (they stay in git history; rotating
 them is an owner call). A site's Wi-Fi profiles belong to its `/boot` role set,
 kept with the site's secrets outside Pi-tools, dropped into the boot `wifi/` folder.
 
+## Hotspot captive portal — `hotspot_portal = yes`, off by default
+
+With `hotspot_portal = yes` under `[network]` in `pitools.txt`, a phone joining the
+hotspot opens the player's page by itself. `setnet` reads the switch at every boot:
+
+- **On** (and `wint` is an AP, and no `uplink-fwd@` is in `starter.txt` or enabled):
+  the hotspot's DNS/DHCP moves to its own dnsmasq, `dnsmasq-portal.service`
+  (`/etc/dnsmasq-portal.conf`, leases in `dnsmasq-portal.leases`), on `wint` only.
+  It answers **every name** with the hotspot's address, except iCloud Private
+  Relay's `mask.icloud.com` / `mask-h2.icloud.com` (NXDOMAIN — Apple's opt-out).
+  The main `/etc/dnsmasq.conf` keeps everything else (the sync network's
+  `10.1.0.1` lines unchanged), minus the hotspot's two lines, plus
+  `except-interface=wint` + `bind-dynamic`; the file as it was is kept in
+  `/etc/dnsmasq.conf.setnet-saved`.
+- **Off** (the default): nothing is written. Turned off after being on, `setnet`
+  puts the saved `/etc/dnsmasq.conf` back byte-for-byte, disables the portal unit
+  and removes its config.
+
+The other half is HTTP: the player's web page must answer the phones' probes with
+a redirect (HPlayer2's `http2` on port 80). Port 443 stays closed: HTTPS from a
+phone's apps is refused at once. No DHCP option 114 — its API needs HTTPS on a
+trusted name, which an offline player has not. A laptop on the hotspot that takes
+its DNS sees every name resolve to the player — pin `ipv4.ignore-auto-dns`.
+Desk proof: `bench/portal-desk.sh`. Phones: the hub's bench card (pi-tools#t-080).
+
 ## Sync-role profiles (`profiles/_disabled/`)
 
 The four `eth0-sync-*` / `wlan0-sync-*` keyfiles are **templates for stamping a

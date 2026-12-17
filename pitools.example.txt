@@ -39,6 +39,14 @@
 # hotspot = no
 # hotspot_password = raspberry
 
+# Hotspot captive portal. OFF by default. Set yes and a phone joining the
+# hotspot opens the player's page by itself (no address to type): the hotspot's
+# DNS answers every name with the player. Read by setnet at every boot — edit,
+# then reboot. Stays off when uplink-fwd@ shares an uplink to the hotspot. The
+# sync network (10.1.0.1) is never touched. Needs HPlayer2 on port 80 (its
+# redirect is what the phone's probe sees).
+# hotspot_portal = no
+
 [modules]
 # Core modules (starter, extendfs, splash, datesync) are always installed.
 #

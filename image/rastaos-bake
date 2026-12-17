@@ -112,7 +112,7 @@ MASK_UNITS="fake-hwclock.service rpi-eeprom-update.service nfs-client.target rsy
 # What network-tools/setnet enables or restarts: hostapd@<iface> per AP profile, dnsmasq for the AP
 # subnets — both with errors ignored, so a mask on either fails silently at the show. A glob, not a list:
 # setnet names the interface. bench/bake-desk.sh checks this against setnet's own systemctl calls.
-SETNET_UNITS="dnsmasq.service hostapd@*.service"
+SETNET_UNITS="dnsmasq.service dnsmasq-portal.service hostapd@*.service"
 # What a Nowde image is built from: a commit touching any of these after the last bin/ commit means the
 # images predate the code (--nowde-from). A new build input (partitions file, a script) goes here.
 NOWDE_SRC="src platformio.ini"
