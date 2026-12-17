@@ -218,6 +218,21 @@ check "the 3 entries reach /data on the next run" 'tail -n 3 "$F" | grep -q "ent
 echo "== A14. status: one line — where, what today, diag"
 check "status names today's count, the cap and diag" 'je status | grep -q "written $TODAY [0-9]* *(cap 24 MB).*flightbox: none" && je status | grep -q "diag: armed"'
 
+echo "== A16. blackbox hotspot counters (pi-tools#t-077): hostapd's lines and apfix's, read apart"
+# journald ANDs matches on different fields: this stub selects nothing for `-u X -t Y` together
+mkdir -p "$T/hbin"; cat > "$T/hbin/journalctl" <<'STUB'
+#!/bin/bash
+u=""; t=""
+while [ $# -gt 0 ]; do case $1 in -u) u=$2; shift ;; -t) t=$2; shift ;; esac; shift; done
+[ -n "$u" ] && [ -n "$t" ] && exit 0
+[ "$u" = hostapd@wint ] && printf '%s\n' 'wint: STA aa:bb IEEE 802.11: associated' 'wint: AP-STA-CONNECTED aa:bb' 'wint: AP-ENABLED'
+[ "$t" = apfix ] && echo 'no station on wint: hostapd@wint restarted'
+exit 0
+STUB
+chmod +x "$T/hbin/journalctl"
+BLACKBOX_LOG=$T/run/bb-hot.log PATH="$T/hbin:$T/bin:$P0" bash "$HERE/blackbox/blackbox" >/dev/null 2>&1
+check "assoc=1 conn=1 apst=1 apfix=1 on the line" 'grep -q " assoc=1 conn=1 apst=1 apfix=1 " "$T/run/bb-hot.log"'
+
 echo "== B. blackbox v3d guards (root in a private mount namespace)"
 if [ "$(id -u)" = 0 ]; then RB=(unshare -m --propagation private bash "$HERE/bench/journal-export-desk.sh" --ns)
 elif sudo -n true 2>/dev/null; then RB=(sudo -n unshare -m --propagation private bash "$HERE/bench/journal-export-desk.sh" --ns)

@@ -73,7 +73,9 @@ HP=$(systemctl is-active "$U" 2>/dev/null)
 HPR=$(systemctl show "$U" -p NRestarts --value 2>/dev/null)
 J=$(journalctl -u "$U" --since -60s --no-pager -o cat 2>/dev/null)
 JK=$(journalctl -k --since -60s --no-pager -o cat 2>/dev/null)
-JA=$(journalctl -u hostapd@wint -t apfix --since -60s --no-pager -o cat 2>/dev/null)
+# hostapd's lines and apfix's are TWO reads: `-u X -t Y` in one journalctl is an AND (different fields
+# match together), so it returned nothing and every hotspot counter read 0 (17/12 bench, pi-tools#t-077)
+JA=$( { journalctl -u hostapd@wint --since -60s --no-pager -o cat; journalctl -t apfix --since -60s --no-pager -o cat; } 2>/dev/null)
 
 # --- mpv: media, position, does it ADVANCE over 1.2 s (y / STALL / idle / noipc)
 MPV=$(python3 - <<'PY' 2>/dev/null
