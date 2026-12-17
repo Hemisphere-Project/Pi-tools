@@ -51,3 +51,29 @@ times in any 10-minute window, and never more than 20 times in one boot (state l
 the counters reset every reboot) — a set that keeps flapping past that ceiling has a hardware
 problem, not a software one. A set that never leaves the hotplug line costs the watcher one poll
 every 60 s and nothing else.
+
+## v4 — the watcher re-asserts the mode in use, not config.txt's (17/12)
+
+HPlayer2's auto-refresh switches the link live to the media's rate (CEA 31, 50 Hz, for a 25 fps
+file — proven on a player 17/12). The watch pass re-forced `config.txt`'s mode (CEA 16 on the
+Biennale golden) when a screen came back, undoing it until the next player start.
+
+Whoever sets the link mode now writes it to **`/run/hdmi-mode`**, one line, the `tvservice -e`
+argument then who wrote it:
+
+```
+CEA 31 HDMI hplayer2 auto-refresh 25 fps
+CEA 16 HDMI hdmi-rehandshake boot
+```
+
+Every pass here writes it after its own `tvservice -e`; HPlayer2 (`core/engine/hdmi.py`,
+`record_mode`) writes it after a switch. On a `nodevice → device` transition the watch pass
+re-asserts that mode **if the returning display offers it** (`tvservice -m <group>` lists it), else
+`config.txt`'s: a different screen plugged in gets the card's own mode, never one only the previous
+screen took. `/run` is tmpfs, so the line is this boot's; no line (no player, an older HPlayer2) or a
+line that is not one = `config.txt`'s mode, as before. Pi-tools reads a file, never HPlayer2. The
+boot and late passes keep asserting `config.txt`'s mode (the late pass restarts the player, which
+re-picks its own).
+
+Desk proof: `bench/hdmi-rehandshake-desk.sh` (stub `tvservice`, `HDMI_RH_CFG` / `HDMI_RH_RUN`
+point the script at a temp `config.txt` and `/run`).

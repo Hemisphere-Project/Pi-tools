@@ -31,14 +31,29 @@
 # acts twice inside its suppression window, never past its rate limit, and never past its
 # per-boot cap — belt, braces, and a backstop for a set that is genuinely flapping.
 #
+#
+# v4 (17/12): the watch pass re-asserts the mode the link was on before the display left, not
+# config.txt's. HPlayer2's auto-refresh switches the link live to the media's rate (CEA 31, 50 Hz,
+# for 25 fps — proven on a player 17/12); re-forcing config.txt's CEA 16 when the screen came back
+# undid it until the next player start. Whoever sets the link mode — every pass here, and
+# HPlayer2 after its own `tvservice -e` — writes it to $RUN/hdmi-mode, one line:
+#     <CEA|DMT> <mode> <HDMI|DVI> <who ...>
+# /run is tmpfs, so the line is this boot's. On a return the watch pass re-asserts that mode when
+# the display offers it (`tvservice -m <group>` lists it), else config.txt's: a different screen
+# plugged in gets the card's own mode, never one only the previous screen took. Nothing here reads
+# HPlayer2: no file (no player, an older player) = config.txt's mode, exactly as before.
+#
 # Reads hdmi_group / hdmi_mode from the [pi3] block first (falls back to the first global
 # ones); hdmi_drive=1 -> DVI signalling. No explicit mode in config.txt -> nothing to do.
 CFG=/boot/config.txt; [ -f /boot/firmware/config.txt ] && CFG=/boot/firmware/config.txt
-STATE=/run/hdmi-rehandshake.state
+CFG=${HDMI_RH_CFG:-$CFG}               # desk tests (bench/hdmi-rehandshake-desk.sh)
+RUN=${HDMI_RH_RUN:-/run}
+STATE=$RUN/hdmi-rehandshake.state
+LEDGER=$RUN/hdmi-mode
 # watch-pass tuning: WSUPPRESS seconds between acts, at most WRATELIMIT acts in any
 # WRATEWINDOW-second span, at most WMAXACTS acts total in one boot (tmpfs state -> resets on reboot).
-WSTATE=/run/hdmi-rehandshake-watch.state
-WACTS=/run/hdmi-rehandshake-watch.acts
+WSTATE=$RUN/hdmi-rehandshake-watch.state
+WACTS=$RUN/hdmi-rehandshake-watch.acts
 WSUPPRESS=90; WRATEWINDOW=600; WRATELIMIT=3; WMAXACTS=20
 LATE=0; WATCH=0; WAIT=20; DELAY=3
 while [ $# -gt 0 ]; do case "$1" in --late) LATE=1 ;; --watch) WATCH=1 ;; --wait) WAIT=${2:-20}; shift ;; *) DELAY=$1 ;; esac; shift; done
@@ -56,21 +71,39 @@ command -v tvservice >/dev/null || { echo "hdmi-rehandshake: no tvservice (KMS s
 # returning one is never a transition (player-066 + ViewSonic VA2261, 17/12: cable out 2 min,
 # `-n` still named it while `tvservice -d` said "Nothing written!"; cable back, 256 bytes —
 # pi-tools#t-077). `-d` reads the EDID live over DDC; it touches neither the link nor the picture.
-EDID_TMP=/run/hdmi-rehandshake.edid
+EDID_TMP=$RUN/hdmi-rehandshake.edid
 present() { rm -f "$EDID_TMP"; tvservice -d "$EDID_TMP" >/dev/null 2>&1; [ -s "$EDID_TMP" ]; }
+# assert_mode <pass> [group mode signal] — config.txt's mode unless one is given; a mode the link
+# took is recorded in $LEDGER for the next watch pass (and anyone else reading it)
 assert_mode() {
-  echo "hdmi-rehandshake: tvservice -e \"$G $m $D\" ($(tvservice -n 2>&1 | tr -d '\n'))"
-  tvservice -e "$G $m $D"
+  local who=$1 ag=${2:-$G} am=${3:-$m} ad=${4:-$D} rc
+  echo "hdmi-rehandshake: tvservice -e \"$ag $am $ad\" ($(tvservice -n 2>&1 | tr -d '\n'))"
+  tvservice -e "$ag $am $ad"; rc=$?
   sleep 1
   # wake the framebuffer so what draws on it next lands on the fresh link
   fbset -depth 8 >/dev/null 2>&1; fbset -depth 32 >/dev/null 2>&1
   tvservice -s
+  [ "$rc" = 0 ] && printf '%s %s %s hdmi-rehandshake %s\n' "$ag" "$am" "$ad" "$who" > "$LEDGER.tmp" \
+    && mv -f "$LEDGER.tmp" "$LEDGER"
 }
+# The mode last set on the link, from $LEDGER ("<group> <mode> <signal>"), or false when there is
+# none this boot or the line is not one.
+last_mode() {
+  local lg='' lm='' ld='' rest
+  [ -f "$LEDGER" ] || return 1
+  read -r lg lm ld rest < "$LEDGER" || [ -n "$lg" ] || return 1
+  case "$lg" in CEA|DMT) ;; *) return 1 ;; esac
+  case "$lm" in ''|*[!0-9]*) return 1 ;; esac
+  case "$ld" in HDMI|DVI) ;; *) return 1 ;; esac
+  echo "$lg $lm $ld"
+}
+# offered <group> <mode>: the display's mode list (`tvservice -m`) carries it
+offered() { tvservice -m "$1" 2>/dev/null | grep -qE "(^|[[:space:]])mode $2:"; }
 if [ "$LATE" = 1 ]; then
   [ "$(cat $STATE 2>/dev/null)" = nodevice ] || { echo "hdmi-rehandshake: late pass, display was present at boot: nothing to do"; exit 0; }
   present || { echo "hdmi-rehandshake: late pass, still no display: nothing to do"; exit 0; }
   echo "hdmi-rehandshake: late pass, a display appeared after boot -> re-negotiate + restart the player"
-  assert_mode
+  assert_mode late
   echo device > $STATE
   systemctl try-restart 'hplayer2@*.service' 2>/dev/null || true
   exit 0
@@ -105,8 +138,16 @@ if [ "$WATCH" = 1 ]; then
     echo "hdmi-rehandshake: watch pass, display returned but $recent act(s) already in the last ${WRATEWINDOW}s (limit $WRATELIMIT): skipping"
     exit 0
   fi
-  echo "hdmi-rehandshake: watch pass, a display returned during the day -> re-negotiate (no player restart)"
-  assert_mode
+  # the mode the link was on before the display left, if this display offers it; else config.txt's
+  wg=$G; wm=$m; wd=$D; why="config.txt's"
+  if last=$(last_mode); then
+    read -r lg lm ld <<< "$last"
+    if [ "$lg $lm" = "$G $m" ]; then why="config.txt's, the last one set"
+    elif offered "$lg" "$lm"; then wg=$lg; wm=$lm; wd=$ld; why="the last one set ($(cut -d' ' -f4- "$LEDGER" 2>/dev/null))"
+    else why="config.txt's — the display does not offer $lg $lm, the last one set"; fi
+  fi
+  echo "hdmi-rehandshake: watch pass, a display returned during the day -> re-negotiate $wg $wm $wd, $why (no player restart)"
+  assert_mode watch "$wg" "$wm" "$wd"
   echo "$now" >> "$WACTS"
   exit 0
 fi
@@ -118,4 +159,4 @@ while ! present; do
 done
 if present; then echo device > $STATE; echo "hdmi-rehandshake: display present after $(( $(date +%s) - t0 )) s"
 else echo nodevice > $STATE; echo "hdmi-rehandshake: no display after $WAIT s: asserting the mode anyway (late pass will retry)"; fi
-assert_mode
+assert_mode boot
