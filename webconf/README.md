@@ -23,4 +23,8 @@ live only what that Save changed in `/boot/wifi`:
   then ignores the markers, and the SYNC panel's legend says the conf decides.
 - **Save & Reboot** runs none of this — the boot applies it all.
 
+The SYNC channel is the alias ending the sync SSID (`ssid=synclink-<channel>`, wlan0 roles): an
+empty field reads and saves as `1`, the templates' channel — `ssid=synclink-` is never written —
+and anything but letters, digits and `_` is refused with the profile left as it is.
+
 Desk proof: `bench/webconf-desk.sh`.

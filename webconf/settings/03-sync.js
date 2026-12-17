@@ -104,25 +104,39 @@ settings.elements['syncmode'] = {
     }
 };
 
+// The sync channel is the alias that ends the sync SSID, `ssid=synclink-<channel>`. A card with no
+// wlan0 sync profile at all (an eth0 role on an installer-made card: no wifi/_disabled/ either)
+// has no SSID to read it from: the field came up empty, and the next Save that switched to a
+// wlan0 role wrote that empty value over the template's — `ssid=synclink-`. Empty reads and saves
+// as 1, the templates' channel; an empty channel is never written.
+const DEFAULT_CHANNEL = '1';
+// What may follow `synclink-` (32-byte SSID): it is read back as the text after the last '-',
+// and a '#' would start a comment.
+const CHANNEL_RE = /^[A-Za-z0-9_]{1,23}$/;
+function channelOf(file) {
+    const l = getLine('ssid=', file);
+    const ssid = l ? l.split('=')[1].split('#')[0].trim() : '';
+    return ssid.split('-').pop();
+}
+
 settings.elements['syncchannel'] = {
     label: 'SYNC channel',
     field: 'text|3',
-    legend: 'channel alias for Wifi Sync (allows distinct sync network, wifi only)<br /><br />',
+    legend: 'channel alias for Wifi Sync (allows distinct sync network, wifi only; empty = 1)<br /><br />',
     value: () => {
-        let ssid = '';
-        for (const file of wlan0Files) {
-            if (fs.existsSync(file)) {
-                const l = getLine('ssid=', file);
-                ssid = l ? l.split('=')[1].split('#')[0].trim() : '';
-                break;
-            }
-        }
-        return ssid.split('-').pop();
+        const file = wlan0Files.find(f => fs.existsSync(f));
+        return (file && channelOf(file)) || DEFAULT_CHANNEL;
     },
     apply: (channel) => {
+        const c = String(channel === undefined || channel === null ? '' : channel).trim() || DEFAULT_CHANNEL;
+        if (!CHANNEL_RE.test(c)) {
+            console.error(`[sync] channel ${JSON.stringify(String(channel))} is not a channel (letters, digits, _) — /boot/wifi left as it is`);
+            return;
+        }
         for (const file of wlan0Files) {
-            if (fs.existsSync(file)) {
-                replaceLine('ssid=', 'ssid=synclink-' + channel, file);
+            // a profile already on that channel is left alone: a plain Save writes nothing
+            if (fs.existsSync(file) && channelOf(file) !== c) {
+                replaceLine('ssid=', 'ssid=synclink-' + c, file);
             }
         }
     }

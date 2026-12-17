@@ -10,6 +10,9 @@
 #   K  a Save that changed the SYNC role (a marker added, removed or changed) restarts the running
 #      player, after the network commands and without blocking; not when /boot/hplayer2.conf
 #      [sync] role decides the role (the page says so), not on a plain Save, not on a reboot
+#   L  the sync channel: empty reads and saves as 1, `ssid=synclink-` is never written (the eth0
+#      card switched to a wlan0 role wrote it), a non-channel is refused, a profile already on the
+#      channel is not rewritten
 #
 # Proves the RULES, not NetworkManager: that NM 1.14 deactivates a removed profile without an
 # autoconnect block and autoconnects the next one is a reading of its source (nm-policy.c), and
@@ -157,6 +160,45 @@ check('K8 legend, no conf: the player restarts', /player restarts/.test(s2.eleme
 fs.writeFileSync(conf, CONF);
 check('K8 legend, conf with a role: names the conf', s2.elements.syncmode.legend().startsWith(conf + ' sets this player'));
 delete process.env.HPLAYER2_CONF;
+
+// The page's Save with some fields changed: every field sent, at the value shown unless changed.
+function pageSave(c, changes) {
+    const el = c.s.elements, v = {};
+    for (const k of Object.keys(el)) v[k] = String(el[k].value());
+    Object.assign(v, changes);
+    for (const k of Object.keys(el)) el[k].apply(v[k]);
+}
+const ssid = (c, n) => (fs.readFileSync(path.join(c.w, n + E), 'utf8').match(/^ssid=.*$/m) || [''])[0];
+// L1. an installer-made eth0 card (no wlan0 profile, no wifi/_disabled/): the field reads 1
+c = card({ ['eth0-sync-STA' + E]: P('_disabled/eth0-sync-STA') });
+check('L1 no wlan0 profile anywhere -> the channel reads 1', c.s.elements.syncchannel.value() === '1');
+// L2. ... and the page's Save that makes it a wlan0 slave writes synclink-1, not synclink-
+hush(); pageSave(c, { synciface: '1', syncmode: '1' }); talk();
+check('L2 eth0 card -> wlan0 slave: ssid=synclink-1', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-1');
+// L3. an emptied field saves as 1, never as `synclink-`
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA').replace('synclink-1', 'synclink-3') });
+hush(); c.s.elements.syncchannel.apply(''); talk();
+check('L3 empty -> synclink-1', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-1');
+hush(); c.s.elements.syncchannel.apply('   '); c.s.elements.syncchannel.apply(undefined); talk();
+check('L3 blank / missing -> still synclink-1', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-1');
+// L4. a channel reaches the profile and the card's own templates
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA'),
+           ['_disabled/wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP') });
+hush(); c.s.elements.syncchannel.apply(' 4 '); talk();
+check('L4 " 4 " -> synclink-4, in the profile and in _disabled/', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-4'
+      && ssid(c, '_disabled/wlan0-sync-AP') === 'ssid=synclink-4');
+// L5. what is not a channel is refused, the profile kept
+hush(); for (const bad of ['a#b', 'x y', 'a-b', 'é', '123456789012345678901234']) c.s.elements.syncchannel.apply(bad); talk();
+check('L5 "a#b" "x y" "a-b" "é" 24 chars -> refused, synclink-4 kept', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-4');
+// L6. a profile already on the channel is not rewritten (a custom SSID survives a plain Save)
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA').replace('ssid=synclink-1', 'ssid=garden-sync-7') });
+hush(); r = save(c, () => plainSave(c), { active: ['sync-sta-wlan0'] }); talk();
+check('L6 plain Save on ssid=garden-sync-7: untouched, nothing run', ssid(c, 'wlan0-sync-STA') === 'ssid=garden-sync-7' && r.ran.length === 0);
+// L7. a card the old bug left on `synclink-` reads 1, and its next Save repairs it
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA').replace('synclink-1', 'synclink-') });
+check('L7 ssid=synclink- reads 1', c.s.elements.syncchannel.value() === '1');
+hush(); pageSave(c, {}); talk();
+check('L7 ... and a Save writes synclink-1', ssid(c, 'wlan0-sync-STA') === 'ssid=synclink-1');
 
 console.log(`${ok} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 JS
