@@ -15,6 +15,10 @@
 #      channel is not rewritten
 #   M  a Save's log lines never carry a password: the hotspot PSK field is marked secret, and both
 #      lines that print what the page sent go through utils.redact
+#   N  a Save that removed an AP profile takes its address off the interface (pi-tools#t-083: a
+#      card left sync with wlan0 holding 10.1.0.1): that one address, on that interface, before the
+#      player restarts; never when a profile still there carries it, never an NM profile's (eth0),
+#      never an address only setnet can render, never on a reboot
 #
 # Proves the RULES, not NetworkManager: that NM 1.14 deactivates a removed profile without an
 # autoconnect block and autoconnects the next one is a reading of its source (nm-policy.c), and
@@ -223,6 +227,47 @@ const wc = fs.readFileSync(path.join(root, 'webconf', 'webconf.js'), 'utf8').spl
 check('M3 `updated:` logs redact(values), the per-field line masks a secret',
       wc.some(l => /'updated: ', redact\(values/.test(l)) && wc.some(l => /'value:', isSecret\(key/.test(l))
       && !wc.some(l => /[(,]\s*values\s*\)/.test(l) || /'value:', value\)/.test(l)));
+
+const FLUSH = 'ip -4 addr flush dev wlan0 to 10.1.0.1/32';
+const isIp = (x) => x.startsWith('ip ');
+// N1. wlan0 master -> no sync, from the page: 10.1.0.1 leaves wlan0, then the player restarts
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('1'); c.s.elements.syncmode.apply('0'); }, { active: ['eth0-dhcp'] }); talk();
+check('N1 wlan0 master -> disable: flush 10.1.0.1 off wlan0, then the restart', r.ran.join(' | ') === FLUSH + ' | ' + RESTART);
+check('N1 ... and a note names it', r.notes.some(n => /wlan0-sync-AP\.nmconnection removed: 10\.1\.0\.1 leaves wlan0/.test(n)));
+// N2. wlan0 master -> wlan0 slave: the slave must not keep the address of the master it follows
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('1'); c.s.elements.syncmode.apply('1'); }, { active: ['eth0-dhcp'] }); talk();
+check('N2 wlan0 master -> wlan0 slave: the flush, then the restart', fs.existsSync(path.join(c.w, 'wlan0-sync-STA' + E))
+      && r.ran.join(' | ') === FLUSH + ' | ' + RESTART);
+// N3. eth0 master -> no sync: an ethernet profile is NM's, its address leaves with it
+c = card({ ['eth0-sync-AP' + E]: P('_disabled/eth0-sync-AP') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('0'); }); talk();
+check('N3 eth0 master -> disable: no ip command', !r.ran.some(isIp) && r.ran.includes(RESTART));
+// N4. wlan0 master -> eth0 master: 10.1.0.1 moves to eth0 (NM's) and leaves wlan0
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('2'); }, { active: ['eth0-dhcp'] }); talk();
+check('N4 wlan0 master -> eth0 master: the flush names wlan0 only', r.ran.filter(isIp).join() === FLUSH);
+// N5. another profile on wlan0 still carries 10.1.0.1 (two AP profiles, one removed): kept
+const AP2 = P('_disabled/wlan0-sync-AP').replace('id=sync-ap-wlan0', 'id=sync-ap-wlan0-b');
+c = card({ ['wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP'), ['wlan0-show-AP' + E]: AP2 });
+hush(); r = save(c, () => fs.unlinkSync(path.join(c.w, 'wlan0-sync-AP' + E))); talk();
+check('N5 the address still on a profile of that interface -> no flush', !r.ran.some(isIp));
+// N6. the hotspot's AP profile removed: interface-name wins over the file name
+const HOT = '[connection]\nid=hotspot\ntype=wifi\ninterface-name=wint\n[wifi]\nmode=ap\nssid=player-000\n[ipv4]\naddress1=10.0.0.1/16,10.0.0.1\nmethod=manual\n';
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['player-hotspot' + E]: HOT });
+hush(); r = save(c, () => fs.unlinkSync(path.join(c.w, 'player-hotspot' + E))); talk();
+check('N6 hotspot profile removed -> ip -4 addr flush dev wint to 10.0.0.1/32', r.ran.join(' | ') === 'ip -4 addr flush dev wint to 10.0.0.1/32');
+// N7. what is not read exactly is never flushed: a {N} address, no address, a client profile
+c = card({ ['wint-tok' + E]: HOT.replace('interface-name=wint\n', '').replace('10.0.0.1/16', '10.0.{N}.1/16'),
+           ['wint-bare' + E]: HOT.replace('interface-name=wint\n', '').replace(/\[ipv4\][^]*$/, ''),
+           ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA') });
+hush(); r = save(c, () => { for (const n of ['wint-tok', 'wint-bare', 'wlan0-sync-STA']) fs.unlinkSync(path.join(c.w, n + E)); }); talk();
+check('N7 {N} token / no address / STA profile removed -> no ip command', !r.ran.some(isIp) && r.ran.includes(RESTART));
+// N8. Save & Reboot: nothing (the boot starts from a bare interface)
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-AP' + E]: P('_disabled/wlan0-sync-AP') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('1'); c.s.elements.syncmode.apply('0'); }, { reboot: true }); talk();
+check('N8 master -> disable + reboot -> nothing', r.ran.length === 0);
 
 console.log(`${ok} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 JS
