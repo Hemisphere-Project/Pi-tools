@@ -362,13 +362,14 @@ def write_if_changed(path, content):
 
 
 def apply_ap(iface, prof):
-    """Bring one interface up as a hostapd AP from its .nmconnection."""
+    """Bring one interface up as a hostapd AP from its .nmconnection.
+    True when hostapd's config or address changed (a running hostapd must be restarted)."""
     conf = hostapd_conf_from_profile(prof, iface)
-    write_if_changed(os.path.join(HOSTAPD_DIR, f"{iface}.conf"), conf)
+    changed = write_if_changed(os.path.join(HOSTAPD_DIR, f"{iface}.conf"), conf)
 
     # Static IP for the hostapd@.service ExecStartPre to apply.
     addr = prof.get('ipv4.address1', '').split(',')[0].strip()   # "10.0.0.1/24"
-    write_if_changed(os.path.join(HOSTAPD_DIR, f"{iface}.ipaddr"), (addr or '') + '\n')
+    changed |= write_if_changed(os.path.join(HOSTAPD_DIR, f"{iface}.ipaddr"), (addr or '') + '\n')
 
     # Take the interface away from NetworkManager (runtime + persistent).
     drop = os.path.join(NM_CONFD, f"{UNMANAGED_PREFIX}{iface}.conf")
@@ -383,6 +384,7 @@ def apply_ap(iface, prof):
     if subprocess.run(['systemctl', 'is-enabled', '--quiet', f'hostapd@{iface}']).returncode != 0:
         rw_on()
         run(f"systemctl enable hostapd@{iface}", check=False)
+    return changed
 
 
 def teardown_ap(iface):
@@ -436,13 +438,20 @@ def reconcile_roles():
             os.system('nmcli connection reload')
         return
 
-    for iface, (prof, _path) in ap.items():
-        apply_ap(iface, prof)
+    changed = {iface: apply_ap(iface, prof) for iface, (prof, _path) in ap.items()}
 
     # NM must re-read the unmanaged drop-ins before we (re)start hostapd.
     os.system('nmcli connection reload')
 
     for iface in ap:
+        if iface in previously and not changed[iface]:
+            # Nothing new for this AP: the boot case. hostapd@ is enabled, so systemd starts it at
+            # boot by itself, alongside this run; a restart here landed in the middle of that start
+            # and the hotspot came up twice — W3 on 10/10, then 8 h with no AP (17/12 post-op bench,
+            # pi-tools#t-077). `start` joins the start under way, or
+            # starts a unit nothing started (enabled only now), and never bounces a running AP.
+            run(f"systemctl start hostapd@{iface}", check=False)
+            continue
         run(f"systemctl restart hostapd@{iface}", check=False)
         if iface not in previously:
             # Fresh handover from NetworkManager. On the Broadcom fullmac chips the

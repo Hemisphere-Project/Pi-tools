@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# setnet-desk — desk proof of setnet's authoritative store (pi-tools#t-055).
+# setnet-desk — desk proof of setnet's authoritative store (pi-tools#t-055), and of hostapd's one
+# start at boot (H, pi-tools#t-077).
 # Runs the real `network-tools/setnet` prune_store() against temp dirs: no NM,
 # no root, no card. Proves the RULE, not the boot — the boot is the bench card.
 set -uo pipefail
@@ -60,5 +61,30 @@ T = int(t) if t.isdigit() else 0
 check('G timeout >= 1 year', T >= 365 * 86400)
 check('G timeout cannot wrap time_t before 2034', 2019686400 + T < 2**31)  # 2034-01-01
 check('G one source: setnet writes no dhclient config', 'dhclient-eth0' not in inspect.getsource(m))
+# H. hostapd starts ONCE at boot (pi-tools#t-077): with the AP already set up and nothing changed,
+#    setnet joins systemd's own start of the enabled unit (`start`), never restarts on top of it;
+#    a changed profile restarts once; a fresh handover from NM keeps its two restarts.
+import types
+m.HOSTAPD_DIR = tempfile.mkdtemp(); m.NM_CONFD = tempfile.mkdtemp()
+calls = []
+m.run = lambda cmd, check=False: (calls.append(cmd), (0, 'country FR'))[1]
+m.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0)   # is-enabled: yes
+m.os.system = lambda *a: 0
+m.time.sleep = lambda *a: None
+m.present_ifaces = lambda: {'wint', 'eth0'}
+prof = {'connection.type': 'wifi', 'wifi.mode': 'ap', 'wifi.ssid': 'player-01',
+        'wifi-security.psk': 'x' * 12, 'ipv4.address1': '10.0.0.1/24'}
+m.scan_active_profiles = lambda: ({'wint': (prof, 'wint-hotspot'+E)}, set())
+hc = lambda: [c for c in calls if 'hostapd@wint' in c and ('start' in c or 'restart' in c)]
+m.reconcile_roles()
+check('H fresh handover: two restarts', hc() == ['systemctl restart hostapd@wint'] * 2)
+calls.clear(); m.reconcile_roles()
+check('H boot, nothing changed: one start, no restart', hc() == ['systemctl start hostapd@wint'])
+prof['wifi.ssid'] = 'player-02'; calls.clear(); m.reconcile_roles()
+check('H ssid changed: one restart', hc() == ['systemctl restart hostapd@wint'])
+prof['ipv4.address1'] = '10.0.1.1/24'; calls.clear(); m.reconcile_roles()
+check('H address changed: one restart', hc() == ['systemctl restart hostapd@wint'])
+calls.clear(); m.reconcile_roles()
+check('H rerun after the change: start only', hc() == ['systemctl start hostapd@wint'])
 print(f'\n{ok} passed, {fail} failed'); sys.exit(1 if fail else 0)
 PY
