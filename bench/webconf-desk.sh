@@ -7,10 +7,14 @@
 #      the SYNC panel re-stamps nothing); a profile changed in place is re-activated only when it
 #      is the active connection, never an AP; a role switch is left to setnet + NM (the removed
 #      profile's deactivation); nothing anywhere takes a connection down
+#   K  a Save that changed the SYNC role (a marker added, removed or changed) restarts the running
+#      player, after the network commands and without blocking; not when /boot/hplayer2.conf
+#      [sync] role decides the role (the page says so), not on a plain Save, not on a reboot
 #
 # Proves the RULES, not NetworkManager: that NM 1.14 deactivates a removed profile without an
 # autoconnect block and autoconnects the next one is a reading of its source (nm-policy.c), and
-# what a real Save does to a wired technician's link is the bench card's to show.
+# what a real Save does to a wired technician's link, and whether a restarted player finds its
+# group on the new network, are the bench card's to show.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 red=0
@@ -108,6 +112,51 @@ hush(); r = save(c, () => fs.appendFileSync(path.join(c.w, 'eth0-dhcp' + E), '# 
 check('J9 reboot asked -> nothing', r.ran.length === 0);
 // J10. terse nmcli output: escaped names come back whole
 check('J10 parseActive unescapes', c.n.parseActive('eth0-dhcp\nsite\\:lan\n').has('site:lan'));
+
+
+const RESTART = 'systemctl --no-block try-restart hplayer2@*.service';
+// K1. eth0-dhcp -> eth0 master: the player restarts, once
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('2'); }); talk();
+check('K1 role switch -> the player restarts (no-block, try-restart)', r.ran.length === 1 && r.ran[0] === RESTART);
+// K2. eth0 master -> back to no sync: a marker removed is a role change too
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('0'); }); talk();
+check('K2 master -> disable -> restart', r.ran.length === 1 && r.ran[0] === RESTART);
+// K3. a slave's new channel (marker changed in place, active): re-activated first, then the player
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp'), ['wlan0-sync-STA' + E]: P('_disabled/wlan0-sync-STA') });
+hush(); r = save(c, () => fs.writeFileSync(path.join(c.w, 'wlan0-sync-STA' + E),
+    P('_disabled/wlan0-sync-STA').replace('ssid=synclink-1', 'ssid=synclink-4')), { active: ['sync-sta-wlan0', 'eth0-dhcp'] }); talk();
+check('K3 slave channel: nmcli up sync-sta-wlan0, then the restart',
+      r.ran.join(' | ') === 'nmcli --wait 0 connection up id sync-sta-wlan0 | ' + RESTART);
+// K4. /boot/hplayer2.conf [sync] role decides: no restart, a note says why
+const CONF = '[player]\nprofile = biennale\n\n[sync]\niface = eth0\nRole: master   ; the wall master\n';
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('1'); }, { conf: CONF }); talk();
+check('K4 conf sets the role -> no restart, a note', r.ran.length === 0 && /hplayer2\.conf \[sync\] role decides/.test(r.notes.join()));
+// K5. a conf with [sync] but no role (wall = yes only), or a role elsewhere: the markers decide -> restart
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp') });
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('1'); },
+                { conf: '[sync]\nwall = yes\n# role = master\n[player]\nrole = x\n' }); talk();
+check('K5 conf without [sync] role -> restart', r.ran.length === 1 && r.ran[0] === RESTART);
+// K6. plain Save on a sync card, and a role switch with Save & Reboot: no restart
+c = card({ ['eth0-sync-AP' + E]: P('_disabled/eth0-sync-AP') });
+hush(); r = save(c, () => plainSave(c)); talk();
+check('K6 plain Save on a master -> no restart', r.ran.length === 0);
+hush(); r = save(c, () => { c.s.elements.synciface.apply('0'); c.s.elements.syncmode.apply('1'); }, { reboot: true }); talk();
+check('K6 role switch + reboot -> no restart (the boot does it)', r.ran.length === 0);
+// K7. a non-marker profile changing (the hotspot password) is not a role change
+c = card({ ['eth0-dhcp' + E]: P('eth0-dhcp') });
+hush(); r = save(c, () => fs.writeFileSync(path.join(c.w, 'wint-hotspot' + E), '[connection]\nid=wint-hotspot\ntype=wifi\n[wifi]\nmode=ap\n')); talk();
+check('K7 a non-sync profile added -> no restart', r.ran.length === 0);
+// K8. the page says what a SYNC change does, and when the conf decides instead
+const conf = path.join(c.t, 'hplayer2.conf');
+process.env.HPLAYER2_CONF = conf;
+for (const k of Object.keys(require.cache)) if (k.startsWith(c.t)) delete require.cache[k];
+const s2 = require(path.join(c.t, 'webconf', 'settings', '03-sync.js'));
+check('K8 legend, no conf: the player restarts', /player restarts/.test(s2.elements.syncmode.legend()));
+fs.writeFileSync(conf, CONF);
+check('K8 legend, conf with a role: names the conf', s2.elements.syncmode.legend().startsWith(conf + ' sets this player'));
+delete process.env.HPLAYER2_CONF;
 
 console.log(`${ok} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 JS

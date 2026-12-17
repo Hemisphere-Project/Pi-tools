@@ -1,4 +1,5 @@
 const { getLine, replaceLine, exec, bootPath } = require('../utils');
+const { confSetsRole, readConf, HPLAYER2_CONF } = require('../netapply');
 const fs = require('fs');
 const path = require('path');
 
@@ -65,7 +66,10 @@ settings.elements['synciface'] = {
 settings.elements['syncmode'] = {
     label: 'SYNC mode',
     field: 'select|disable[0],slave[1],master[2]',
-    legend: '',
+    // Read at every page load: HPlayer2's conf may decide the role instead of this panel.
+    legend: () => confSetsRole(readConf())
+        ? `${HPLAYER2_CONF} sets this player's sync role: this panel changes its network profiles only`
+        : 'a change applies at Save: the network switches, then the player restarts on its new role',
     value: () => {
         if (fs.existsSync(path.join(wifiDir, 'wlan0-sync-AP.nmconnection')) || fs.existsSync(path.join(wifiDir, 'eth0-sync-AP.nmconnection'))) {
             return 2;

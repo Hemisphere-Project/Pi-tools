@@ -66,6 +66,7 @@ function card(bootWifi, keep) {
     const t = fs.mkdtempSync(path.join(os.tmpdir(), 'ndesk-'));
     fs.mkdirSync(path.join(t, 'webconf', 'settings'), { recursive: true });
     fs.copyFileSync(path.join(root, 'webconf', 'settings', '03-sync.js'), path.join(t, 'webconf', 'settings', '03-sync.js'));
+    fs.copyFileSync(path.join(root, 'webconf', 'netapply.js'), path.join(t, 'webconf', 'netapply.js'));
     fs.writeFileSync(path.join(t, 'webconf', 'utils.js'),
         `const real = require(${JSON.stringify(path.join(root, 'webconf', 'utils.js'))});\n` +
         `module.exports = Object.assign({}, real, { bootPath: (...p) => require('path').join(${JSON.stringify(path.join(t, 'boot'))}, ...p) });\n`);

@@ -103,6 +103,9 @@ class Server {
                 if (typeof this.settings[i].elements[key].value === 'function') {
                     sets[i].elements[key].value = this.settings[i].elements[key].value();
                 }
+                if (typeof this.settings[i].elements[key].legend === 'function') {
+                    sets[i].elements[key].legend = this.settings[i].elements[key].legend();
+                }
                 if (typeof sets[i].elements[key].apply === 'function') {
                     delete sets[i].elements[key].apply;
                 }

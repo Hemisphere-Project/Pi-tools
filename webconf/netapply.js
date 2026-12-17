@@ -11,15 +11,24 @@
 //     (a slave's new sync channel, an edited eth0 profile). Never `down`: a connection taken down
 //     by hand stays blocked from autoconnect until a reboot. An AP profile is setnet's (hostapd,
 //     restarted by setnet when its config changed) and is never handed to nmcli.
+//   - HPlayer2 reads its sync role from the /boot/wifi markers at start only: a Save that added,
+//     removed or changed a marker restarts the running player unit — unless /boot/hplayer2.conf
+//     [sync] role decides the role, which the markers then do not.
 //
-// A Save that changed nothing runs nothing. A Save & Reboot runs nothing either — the boot
-// applies it all.
+// A Save that changed nothing runs nothing: no nmcli, no restart. A Save & Reboot runs nothing
+// either — the boot applies it all.
 
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
 const EXT = '.nmconnection';
+// The files HPlayer2's markers_sync() reads (core/engine/bootconf.py).
+const SYNC_MARKER = /^(eth0|wlan0)-sync-(AP|STA)\.nmconnection$/;
+// Where HPlayer2 reads its conf (bootconf: HPLAYER2_CONF, else /boot/hplayer2.conf): a [sync]
+// role there wins over the markers.
+const HPLAYER2_CONF = process.env.HPLAYER2_CONF || '/boot/hplayer2.conf';
+const PLAYER_UNITS = 'hplayer2@*.service';
 
 // name -> content of the top-level profiles of a /boot/wifi folder.
 function snapshot(dir) {
@@ -68,9 +77,29 @@ function parseActive(out) {
         .map(l => l.replace(/\\(.)/g, '$1')));
 }
 
+// True when an HPlayer2 conf text sets [sync] role (any value, `none` included): HPlayer2 then
+// takes the role from there and ignores the /boot/wifi markers (bootconf.resolve_sync). Read the
+// way its ConfigParser reads it: section names as written, keys in any case, `=` or `:`.
+function confSetsRole(text) {
+    let section = null;
+    for (let line of String(text || '').split('\n')) {
+        line = line.trim();
+        if (!line || line[0] === '#' || line[0] === ';') continue;
+        const s = line.match(/^\[(.*)\]$/);
+        if (s) { section = s[1]; continue; }
+        if (section === 'sync' && /^role\s*[=:]/i.test(line)) return true;
+    }
+    return false;
+}
+
+function readConf(file) {
+    try { return fs.readFileSync(file || HPLAYER2_CONF, 'utf8'); } catch (err) { return ''; }
+}
+
 // What to run after a Save, from the /boot/wifi snapshots taken before it and after setnet.
 //   ctx.reboot    the Save asked for a reboot: run nothing
 //   ctx.isActive  id -> true when that connection is active now (asked only for a changed profile)
+//   ctx.conf      the text of HPlayer2's conf ('' when absent)
 // Returns { cmds: [argv...], notes: [string...] }.
 function plan(before, after, ctx) {
     const cmds = [], notes = [];
@@ -82,6 +111,18 @@ function plan(before, after, ctx) {
         if (now.type === 'wifi' && now.mode === 'ap') continue;     // hostapd's, via setnet
         if (!(ctx.isActive(now.id) || (was.id !== now.id && ctx.isActive(was.id)))) continue;
         cmds.push(['nmcli', '--wait', '0', 'connection', 'up', 'id', now.id]);
+    }
+
+    // The player last: it starts on the network the lines above settle (as at boot, where it
+    // does not wait for a lease either).
+    const markers = d.added.concat(d.removed, d.changed).filter(n => SYNC_MARKER.test(n));
+    if (markers.length) {
+        if (confSetsRole(ctx.conf)) {
+            notes.push(`sync profiles changed (${markers.join(' ')}), but ${HPLAYER2_CONF} [sync] role decides the player's role: player not restarted`);
+        } else {
+            notes.push(`sync profiles changed (${markers.join(' ')}): restarting the player so it takes the new role`);
+            cmds.push(['systemctl', '--no-block', 'try-restart', PLAYER_UNITS]);
+        }
     }
     return { cmds, notes };
 }
@@ -106,15 +147,19 @@ function activeConnections() {
     }
 }
 
-// Plan, then run, after a Save. `opts` overrides the real nmcli (desk tests).
+// Plan, then run, after a Save. `opts` overrides the real nmcli/systemctl/conf (desk tests).
 function apply(before, after, opts) {
     opts = opts || {};
     let active = null;                         // asked at most once, and only when a profile changed
     const isActive = opts.isActive || ((id) => (active = active || activeConnections()).has(id));
-    const p = plan(before, after, { reboot: !!opts.reboot, isActive });
+    const p = plan(before, after, {
+        reboot: !!opts.reboot,
+        isActive,
+        conf: opts.conf !== undefined ? opts.conf : readConf()
+    });
     p.notes.forEach(n => console.log('[netapply] ' + n));
     p.cmds.forEach(c => { console.log('[netapply] ' + c.join(' ')); (opts.run || run)(c); });
     return p;
 }
 
-module.exports = { snapshot, diff, profile, parseActive, plan, apply };
+module.exports = { snapshot, diff, profile, parseActive, confSetsRole, readConf, plan, apply, SYNC_MARKER, HPLAYER2_CONF };

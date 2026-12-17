@@ -16,6 +16,11 @@ live only what that Save changed in `/boot/wifi`:
   that connection and autoconnects the new one.
 - **a profile changed in place** that is the active connection is re-activated
   (`nmcli --wait 0 connection up id …`); an AP profile is setnet's (hostapd), never nmcli's.
+- **a SYNC role change** (a `<eth0|wlan0>-sync-<AP|STA>` marker added, removed or changed — the
+  files HPlayer2 reads its role from, at start only) restarts the running player
+  (`systemctl --no-block try-restart 'hplayer2@*.service'`) after the network commands, so the
+  role takes effect without a reboot. Not when `/boot/hplayer2.conf` sets `[sync] role`: HPlayer2
+  then ignores the markers, and the SYNC panel's legend says the conf decides.
 - **Save & Reboot** runs none of this — the boot applies it all.
 
 Desk proof: `bench/webconf-desk.sh`.
