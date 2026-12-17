@@ -2,8 +2,9 @@
 # a numbered slot). Sourced by sdhub; NOT by station: station keeps running exactly as it was.
 # shellcheck shell=bash
 #
-# Cut from ~/postop/kit/station on 2026-12-17 (sha256 below). sdhub warns at start when station
-# changed since the cut, so a fix made in station is not silently missing here.
+# Cut from ~/postop/kit/station on 2026-12-17, re-synced with it 2026-12-18 (#t-087's rollback rule;
+# sha256 below). sdhub warns at start when station changed since the cut, so a fix made in station
+# is not silently missing here.
 #
 # What differs from station, and only this:
 #   · every device access goes through hw_* (the real ones below; `sdhub --sim` swaps in fakes)
@@ -15,10 +16,10 @@
 #   · burn: progress from the kernel's per-disk counters + burn-batch's phase lines
 #   · write_guard runs before every raw write
 #
-# The caller provides: KIT DAY RUN INVOKER IMG BURN CAP KEEP STORE MEDIA_RE CONF LEDGER LEDGER_HEAD
+# The caller provides: KIT DAY RUN INVOKER IMG BURN CAP KEEP (ROLLBACK_SET ROLLBACK_HEADS, may be empty) STORE MEDIA_RE CONF LEDGER LEDGER_HEAD
 #   SLOT ID TAB SERIAL T0 READ_S, and the functions set_state, ask_post, ask_wait, dev_now,
 #   card_still_in.
-LIB_STATION_CUT=ed85411703de60b7004be2adf80e8a8827549788e433e216ac66781aaf809a55
+LIB_STATION_CUT=82f6d11fdf52c1a79ede8b2d0990e2fc6b327b27be4767b9ff7a207d100c634b
 MAX_SECTORS=$(( 256 * 1024 * 1024 * 2 ))      # 256 GiB in 512-B sectors: anything bigger is not a card
 
 # ── hardware access (real) ───────────────────────────────────────────────────────────────────
@@ -108,6 +109,22 @@ serial_twins() {  # other disks holding a card whose reader answers to this slot
 is_keep() {  # is_keep <name>... : one of them is on the §B KEEP list
     local k n
     for n in "$@"; do for k in $KEEP; do [ -n "$n" ] && [ "${n,,}" = "${k,,}" ] && return 0; done; done
+    return 1
+}
+rollback_suspect() {  # rollback_suspect <hplayer2-head> <name>... : 0 = hold it for the rollback signature
+    # The 28/09 install kept each player's originals in /data/pt-backup-2026-09-28. Missing on one of
+    # ITS players (ROLLBACK_SET, matched like KEEP) whose rootfs still carries a head that install left
+    # (ROLLBACK_HEADS) = /data went back to before 28/09. A card off the set never had the backup, and a
+    # head outside the list says the card never got the install (replaced before it): no hold, and the
+    # second case says so in RB_NOTE. #t-087: on 17/12 the role-only rule held LUCIA_1/2, kouagou3-04
+    # and a first Kouagou01-64 on HPlayer2 f32aad3 — none a rollback. An unreadable head still holds.
+    local hp=$1 h n k on=""; shift
+    RB_NOTE=""
+    for n in "$@"; do for k in ${ROLLBACK_SET:-}; do [ -n "$n" ] && [ "${n,,}" = "${k,,}" ] && on=y; done; done
+    [ -n "$on" ] || return 1
+    [ -n "$hp" ] && [ "$hp" != "?" ] || return 0
+    for h in ${ROLLBACK_HEADS:-}; do [[ ${hp,,} == "${h,,}"* ]] && return 0; done
+    RB_NOTE="(no pt-backup-2026-09-28, but HPlayer2 $hp is no head the 28/09 install left: not on it, not a hold) "
     return 1
 }
 
@@ -308,7 +325,10 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
     VERDICT=OK; REASON=""
     [ "$b$r$dd" = yyy ]                     || { VERDICT=HOLD; REASON+="mount boot=$b root=$r data=$dd; "; }
     [ "$IOERR" -gt 0 ] || [ "$MEDIA_ERR" -gt 0 ] && { VERDICT=HOLD; REASON+="I/O errors ($IOERR kernel, $MEDIA_ERR media) → image it, condemn; "; }
-    [ -n "$ROLE" ] && [ "$PTB" = ABSENT ]   && { VERDICT=HOLD; REASON+="sync player without pt-backup-2026-09-28 = rollback signature → condemn?; "; }
+    if [ "$PTB" = ABSENT ]; then
+        if rollback_suspect "$HP" "$LABEL" "$HOST" "$SN"; then VERDICT=HOLD; REASON+="28/09 player without pt-backup-2026-09-28 = rollback signature → condemn?; "
+        else REASON+=$RB_NOTE; fi
+    fi
     [ -n "$ROLE" ] && [ $dd = y ] && [ "$MEDIA_N" = 0 ] && { VERDICT=HOLD; REASON+="sync player with no media; "; }
     case "$VER" in 7.5*) [ -z "$SN" ] || [ "$SN" = player-000 ] && { VERDICT=HOLD; REASON+="already a fresh 7.5 card — done before?; "; } ;; esac
     is_keep "$LABEL" "$HOST" "$SN"         && { VERDICT=HOLD; REASON+="§B bench player (KEEP list) — boot it on its old card first, or [b] to skip §B; "; }

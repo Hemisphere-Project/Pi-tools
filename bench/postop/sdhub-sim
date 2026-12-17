@@ -24,7 +24,7 @@ mkdir -p "$DIR"; DIR=$(readlink -f "$DIR")
 shift 2
 
 # ── fixtures ─────────────────────────────────────────────────────────────────────────────────
-mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync noptb broken nogit]
+mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync noptb broken nogit prehead]
     local t=$1 host=$2 sn=$3 ver=$4; shift 4
     local flags=" $* "
     mkdir -p "$t"/{boot/wifi,root/etc,root/opt/Pi-tools,root/usr/local/bin,data/media,data/var/log}
@@ -41,6 +41,7 @@ mktrees() {   # mktrees <dir> <hostname> <starter-name> <version> [flags: sync n
         mkdir -p "$t/root/opt/HPlayer2"
         ( cd "$t/root/opt/HPlayer2" && git init -q && echo "v1" > player.conf \
           && git -c user.name=sim -c user.email=sim@sim add -A && git -c user.name=sim -c user.email=sim@sim commit -qm "sim base" \
+          && { [[ $flags != *" prehead "* ]] || git -c user.name=sim -c user.email=sim@sim commit -q --allow-empty -m "sim: a field patch older than the 28/09 install"; } \
           && echo "v1 + a field edit" > player.conf )
     fi
     head -c 300000 /dev/urandom > "$t/data/media/clip-a.mp4"
@@ -166,6 +167,12 @@ EOF
     mkfix kxkm-34       kxkm-34       kxkm-34       7.0
     mkfix broken        B1            B1            7.0 62333952 broken
     mkfix big           W9            W9            7.0 1171875000
+    # the rollback test (#t-087): two cards of the 28/09 set, one off it — all with a sync role, none with the backup
+    mkfix rbset-41      rbset-41      rbset-41      7.0 62333952 sync noptb
+    mkfix rbset-42      rbset-42      rbset-42      7.0 62333952 sync noptb prehead
+    mkfix rboff-44      rboff-44      rboff-44      7.0 62333952 sync noptb
+    { echo 'ROLLBACK_SET="RBSET-41 rbset-42"'
+      echo "ROLLBACK_HEADS=\"$(git -C "$DIR/fixtures/rbset-41/tree/root/opt/HPlayer2" rev-parse --short=7 HEAD)\""; } >> "$DIR/kit/postop.conf"
     echo "sim ready in $DIR (CAP $cap)"
 }
 
@@ -414,6 +421,18 @@ cmd_test() {
     check "J: [b] at HOLD burns even with autoburn off"  bash -c "grep -q ',player-000,75,player-075,.*,verified+p4 player-075,' '$DIR/day/ledger.csv'"
     cmd_remove sdb; cmd_remove sdf
     wait_for 10 "slot 1 EMPTY" is_stage 1 EMPTY
+
+    echo "== N: the rollback test is scoped to the 28/09 set (#t-087): on it + its head → HOLD; off it, or another head → read"
+    cmd_insert sdb rbset-41; cmd_insert sdd rboff-44; cmd_insert sde rbset-42
+    wait_for 40 "slot 1 HOLD" is_stage 1 HOLD
+    check "N: a set player on the install's head, no backup → HOLD rollback" grep -q 'rollback signature' "$(R)/slot1.st"
+    wait_for 40 "slot 4 READ-DONE" is_stage 4 READ-DONE; wait_for 40 "slot 5 READ-DONE" is_stage 5 READ-DONE
+    check "N: off the set (sync role, no backup) → read, not held" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot4.st')\" = READ-DONE ] && ! grep -q 'rollback' '$DIR/day/cards/rboff-44/summary.txt'"
+    check "N: on the set, another head → read, the summary says why" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot5.st')\" = READ-DONE ] && grep -q 'not on it, not a hold' '$DIR/day/cards/rbset-42/summary.txt'"
+    answer 1 k
+    wait_for 10 "slot 1 KEPT" is_stage 1 KEPT
+    cmd_remove sdb; cmd_remove sdd; cmd_remove sde
+    wait_for 10 "slots 1, 4, 5 EMPTY" all_stage EMPTY 1 4 5
 
     echo "== K: a reader owned by a station tab"
     main_stop
