@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# setnet-desk — desk proof of setnet's authoritative store (pi-tools#t-055), and of hostapd's one
-# start at boot (H, pi-tools#t-077).
+# setnet-desk — desk proof of setnet's authoritative store (pi-tools#t-055), of hostapd's one
+# start at boot (H, pi-tools#t-077), and of two hostapd APs both kept off NetworkManager (I,
+# pi-tools#t-081).
 # Runs the real `network-tools/setnet` prune_store() against temp dirs: no NM,
 # no root, no card. Proves the RULE, not the boot — the boot is the bench card.
 set -uo pipefail
@@ -86,5 +87,51 @@ prof['ipv4.address1'] = '10.0.1.1/24'; calls.clear(); m.reconcile_roles()
 check('H address changed: one restart', hc() == ['systemctl restart hostapd@wint'])
 calls.clear(); m.reconcile_roles()
 check('H rerun after the change: start only', hc() == ['systemctl start hostapd@wint'])
+# I. two APs (a sync master: wint hotspot + wlan0 sync) are BOTH unmanaged, and NetworkManager.conf's
+#    p2p-dev-* stays. The merge below is NM 1.14's read_config for a device-spec key (nm-config.c):
+#    NetworkManager.conf, then conf.d/*.conf in name order; `key=` replaces, `key+=` appends what is
+#    not there yet, `key-=` removes. The 7.5.1 files used `=`: only the last one counted (bench-02).
+import glob as _glob
+def nm_unmanaged(base, confd):
+    val = []
+    for f in [base] + sorted(_glob.glob(os.path.join(confd, '*.conf'))):
+        sect = ''
+        for line in open(f):
+            line = line.strip()
+            if line.startswith('['): sect = line.strip('[]'); continue
+            if sect != 'keyfile' or '=' not in line or line.startswith('#'): continue
+            k, v = (x.strip() for x in line.split('=', 1))
+            specs = [x for x in v.replace(';', ',').split(',') if x]
+            if k == 'unmanaged-devices': val = specs
+            elif k == 'unmanaged-devices+': val += [x for x in specs if x not in val]
+            elif k == 'unmanaged-devices-': val = [x for x in val if x not in specs]
+    return set(val)
+nmconf = os.path.join(tempfile.mkdtemp(), 'NetworkManager.conf')
+open(nmconf, 'w').write('[main]\nplugins=keyfile\ndns=none\n\n[keyfile]\nunmanaged-devices=interface-name:p2p-dev-*\n')
+m.HOSTAPD_DIR = tempfile.mkdtemp(); m.NM_CONFD = tempfile.mkdtemp()
+open(os.path.join(m.NM_CONFD, '91-rastaos-scan.conf'), 'w').write('[device]\nwifi.scan-rand-mac-address=no\n')
+m.present_ifaces = lambda: {'wint', 'wlan0', 'eth0'}
+sync_ap = dict(prof, **{'wifi.ssid': 'synclink-1', 'ipv4.address1': '10.1.0.1/24'})
+m.scan_active_profiles = lambda: ({'wint': (prof, 'wint-hotspot'+E), 'wlan0': (sync_ap, 'wlan0-sync-AP'+E)}, set())
+calls.clear(); m.reconcile_roles()
+eff = nm_unmanaged(nmconf, m.NM_CONFD)
+check('I two APs: NM leaves wint AND wlan0, and p2p-dev-* stays',
+      eff == {'interface-name:p2p-dev-*', 'interface-name:wint', 'interface-name:wlan0'})
+check('I one drop-in per AP, each appending', sorted(os.listdir(m.NM_CONFD)) == ['50-hostapd-wint.conf', '50-hostapd-wlan0.conf', '91-rastaos-scan.conf']
+      and all('unmanaged-devices+=' in open(os.path.join(m.NM_CONFD, f)).read() for f in os.listdir(m.NM_CONFD) if f.startswith('50-')))
+# ... the 7.5.1 files (`=`) are rewritten by the next run: a card updated in place converges
+for i in ('wint', 'wlan0'):
+    open(os.path.join(m.NM_CONFD, f'50-hostapd-{i}.conf'), 'w').write(f'[keyfile]\nunmanaged-devices=interface-name:{i}\n')
+check('I (the 7.5.1 `=` files: wlan0 alone, the bench-02 reading)', nm_unmanaged(nmconf, m.NM_CONFD) == {'interface-name:wlan0'})
+m.reconcile_roles()
+check('I ... rewritten by the next setnet: both again', nm_unmanaged(nmconf, m.NM_CONFD)
+      == {'interface-name:p2p-dev-*', 'interface-name:wint', 'interface-name:wlan0'})
+# ... one AP torn down while the other stays: wlan0 goes back to NM, wint stays off it
+m.scan_active_profiles = lambda: ({'wint': (prof, 'wint-hotspot'+E)}, {'wlan0'})
+calls.clear(); m.reconcile_roles()
+check('I wlan0 AP dropped: wint still unmanaged, wlan0 managed again',
+      nm_unmanaged(nmconf, m.NM_CONFD) == {'interface-name:p2p-dev-*', 'interface-name:wint'})
+check('I ... wlan0 handed back at runtime, wint untouched', 'nmcli device set wlan0 managed yes' in calls
+      and 'systemctl disable --now hostapd@wlan0' in calls and not [c for c in calls if 'managed yes' in c and 'wint' in c])
 print(f'\n{ok} passed, {fail} failed'); sys.exit(1 if fail else 0)
 PY
