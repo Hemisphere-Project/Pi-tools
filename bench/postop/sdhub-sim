@@ -378,7 +378,9 @@ cmd_test() {
     check "D: card set back read-write before the burn"  grep -q "setrw $DIR/dev/sdb" "$DIR/blockdev.log"
     check "D: slot 3's ABORTED untouched meanwhile"      is_stage 3 ABORTED
     cmd_remove sdb; cmd_remove sda; cmd_remove sdf
-    wait_for 10 "slots empty" bash -c "[ \"\$(cut -d'|' -f1 '$(R)/slot6.st')\" = EMPTY ]"
+    # all three, not slot 6 alone: E re-uses sdb at once, and a DONE worker that has not yet seen its
+    # pull (it looks every ~3 s) never sees the swap — slot 1 stayed DONE, E timed out (#t-087, 18/12)
+    wait_for 10 "slots 1, 2, 6 EMPTY" all_stage EMPTY 1 2 6
 
     echo "== E: HOLD (KEEP list) → keep"
     cmd_insert sdb s05-55-l
