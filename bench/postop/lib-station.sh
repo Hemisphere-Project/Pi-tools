@@ -12,6 +12,8 @@
 #   · the number question goes out as soon as the card's name is known (number_early, during the
 #     capture) and is collected after it (settle_number) — the capture runs while it waits
 #   · numbers.txt check + append happen under a lock (two slots filing at once)
+#   · « local commits never pushed » keeps only what no laptop clone's remotes reach (CLONE_ROOTS,
+#     pi-tools#t-088: the card's own remote refs are stale — 17/12 listed 328 commits, all pushed)
 #   · a card mounted outside the desktop's automount places is refused, never unmounted
 #   · burn: progress from the kernel's per-disk counters + burn-batch's phase lines
 #   · write_guard runs before every raw write
@@ -226,6 +228,45 @@ stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@
     [ "$NAME_RES" = "$NEWNAME" ]
 }
 
+# ── « local commits never pushed », asked of the laptop's own clones (pi-tools#t-088) ─────────
+# A card checkout's remote-tracking refs are as old as its last fetch: a patch pushed from the bench
+# and never fetched on the card reads as local there. On 17/12 that wrote 118 files naming 131 HPlayer2
+# and 197 Pi-tools commits, every one already upstream. The candidates stay the card's own
+# `HEAD --branches --not --remotes`; one that a laptop clone of the same repo reaches from ITS remotes
+# is pushed. CLONE_ROOTS (postop.conf) = where those clones live; no clone found = the old answer,
+# said to be unchecked. Read-only on the clones: no fetch, no lock.
+gitq() { git -c safe.directory='*' -C "$@"; }
+laptop_clones() {   # laptop_clones <name>...: clones under CLONE_ROOTS whose folder or origin repo is one of the names
+    local root g d b u n
+    for root in ${CLONE_ROOTS:-}; do
+        [ -d "$root" ] || continue
+        find "$root" -maxdepth 4 -name .git -prune -print 2>/dev/null | while IFS= read -r g; do
+            d=${g%/.git}; b=${d##*/}
+            u=$(gitq "$d" --no-optional-locks remote get-url origin 2>/dev/null); u=${u%/}; u=${u%.git}; u=${u##*[/:]}
+            for n in "$@"; do
+                [ -n "$n" ] && { [ "${b,,}" = "${n,,}" ] || [ "${u,,}" = "${n,,}" ]; } && { echo "$d"; break; }
+            done
+        done
+    done | sort -u
+}
+unpushed() {   # unpushed <card checkout>: sets UP_L (card-local commits) UP_MISS (those no laptop clone's
+    # remotes reach, newest first, one sha a line) UP_N (their count) UP_CLONES (the clones asked; empty = unchecked)
+    local rd=$1 n u cand c
+    n=${rd##*/}
+    u=$(gitq "$rd" --no-optional-locks remote get-url origin 2>/dev/null); u=${u%/}; u=${u%.git}; u=${u##*[/:]}
+    cand=$(gitq "$rd" --no-optional-locks rev-list HEAD --branches --not --remotes 2>/dev/null)
+    UP_L=$(grep -c . <<<"$cand"); UP_MISS=""; UP_N=0; UP_CLONES=""
+    [ "$UP_L" -gt 0 ] || return 0
+    UP_MISS=$cand
+    UP_CLONES=$(laptop_clones "$n" "$u")
+    if [ -n "$UP_CLONES" ]; then
+        UP_MISS=$(LC_ALL=C comm -23 <(LC_ALL=C sort -u <<<"$cand") \
+                      <(while IFS= read -r c; do gitq "$c" --no-optional-locks rev-list --remotes 2>/dev/null; done <<<"$UP_CLONES" | LC_ALL=C sort -u))
+        [ -n "$UP_MISS" ] && UP_MISS=$(grep -Fx -f <(printf '%s\n' "$UP_MISS") <<<"$cand")   # back in the card's order
+    fi
+    UP_N=$(grep -c . <<<"$UP_MISS")
+}
+
 # ── §A, extended (station's read_card) ───────────────────────────────────────────────────────
 read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fields; 2 = refused (mounted elsewhere), 3 = card left
     local d=$1 D P M=$RUN/mnt-$ID W=$RUN/work-$ID p mp g rd n b=n r=n dd=n
@@ -282,6 +323,7 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
     fi
 
     # rootfs: the checklist's manifest (comparable with the packs' tree files) + what to keep
+    UNPUSHED=""; UP_LOCAL=0
     if [ $r = y ]; then
         set_state CAPTURE "rootfs manifest"
         (cd "$M/root" && find opt/Pi-tools etc usr/local -path '*/.git' -prune -o -type f -print0 2>/dev/null | sort -z | xargs -0 md5sum) > "$W/root.md5" 2>/dev/null
@@ -303,15 +345,25 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
               git -c safe.directory='*' -C "$rd" --no-optional-locks stash list
               git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline -8; } > "$W/git-$n.txt" 2>&1
             git -c safe.directory='*' -C "$rd" --no-optional-locks diff HEAD > "$W/git-$n.diff" 2>/dev/null
-            if [ -n "$(git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline HEAD --branches --not --remotes 2>/dev/null | head -1)" ]; then
-                git -c safe.directory='*' -C "$rd" --no-optional-locks log --oneline HEAD --branches --not --remotes > "$W/git-$n.local-commits.txt" 2>/dev/null
-                git -c safe.directory='*' -C "$rd" --no-optional-locks format-patch -q -o "$W/patches-$n" HEAD --branches --not --remotes 2>/dev/null
+            unpushed "$rd"
+            UP_LOCAL=$(( UP_LOCAL + UP_L ))
+            [ "$UP_L" -gt 0 ] && echo "card-local commits: $UP_L · on no laptop clone's remotes: $UP_N · asked: $([ -n "$UP_CLONES" ] && tr '\n' ' ' <<<"$UP_CLONES" || echo 'no laptop clone under CLONE_ROOTS — unchecked')" >> "$W/git-$n.txt"
+            if [ "$UP_N" -gt 0 ]; then
+                gitq "$rd" --no-optional-locks log --oneline --no-walk=unsorted --stdin <<<"$UP_MISS" > "$W/git-$n.local-commits.txt" 2>/dev/null
+                up_k=1
+                while IFS= read -r up_s; do   # oldest first, numbered as one series
+                    gitq "$rd" --no-optional-locks format-patch -q --root -1 --start-number $up_k -o "$W/patches-$n" "$up_s" 2>/dev/null
+                    up_k=$(( up_k + 1 ))
+                done < <(tac <<<"$UP_MISS")
+                UNPUSHED+="$n $UP_N$([ -n "$UP_CLONES" ] && echo " of $UP_L" || echo " (unchecked: no laptop clone)") · "
             fi
             [ -s "$W/git-$n.diff" ] || rm -f "$W/git-$n.diff"
         done
         # the checklist's file name, kept for its readers
         [ -f "$W/git-HPlayer2.txt" ] && { head -1 "$W/git-HPlayer2.txt"; sed -n '3,$p' "$W/git-HPlayer2.txt" | grep -E '^( M|M |\?\?| D|A |MM)' ; } > "$W/hplayer2.txt"
     fi
+    UNPUSHED=${UNPUSHED% · }
+    [ -n "$UNPUSHED" ] || UNPUSHED="none$([ "$UP_LOCAL" -gt 0 ] && echo " — the card's $UP_LOCAL local commit(s) are all on a laptop clone's remotes")"
 
     # kernel complaints about this device during the read
     hw_kernel "$kstart" | grep -E "(dev |\[|\b)${d}(p?[0-9]+)?\b" | grep -i -E "error|fail|offline|critical|reset" > "$W/kernel.txt"
@@ -342,7 +394,7 @@ read_card() {   # read_card <disk> — sets LABEL O VERDICT REASON + ledger fiel
         echo "trail: $(ls "$M/data/var/log/journal-export" 2>/dev/null | sed -n '1p;$p' | tr '\n' ' ')| blackbox.log $(du -h "$M/data/var/log/blackbox.log" 2>/dev/null | cut -f1)"
         for p in 2 3; do echo "fs p$p: $(grep -E '^(Filesystem state|FS Error count|Mount count|Last mount time|Last write time)' "$W/sb-p$p.txt" 2>/dev/null | tr -s ' ' | tr '\n' ' ')$(tail -1 "$W/fsck-p$p.txt" 2>/dev/null)"; done
         echo "media (listed, NOT copied): $MEDIA_N file(s) in /data/media, set $MEDIA_SET$([ -s "$W/root-media-list.txt" ] && echo " · $(wc -l < "$W/root-media-list.txt") media file(s) on the rootfs, see root-media-list.txt")"
-        echo "local commits never pushed: $(cd "$W" && ls git-*.local-commits.txt 2>/dev/null | sed 's/git-//;s/\.local-commits\.txt//' | tr '\n' ' ')"
+        echo "local commits never pushed: $UNPUSHED"
         echo "kernel: $IOERR I/O error line(s) during the read$( [ -s "$W/kernel.txt" ] && echo " — see kernel.txt")"
         echo "release receipt: ${REL_TAG:-$([ -n "$REL" ] && echo 'no tag' || echo none)}$([ "$REL_SAME" = 1 ] && echo " — identical to the image's: burned from it already")"
     } > "$W/summary.txt"

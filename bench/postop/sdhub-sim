@@ -281,6 +281,13 @@ cmd_test() {
     t0=$(date +%s)
     cmd_init 2 >/dev/null
     : > "$DIR/main.log"
+    # « local commits never pushed » asks the laptop's clones (#t-088): LCD6-04 carries a bench patch the
+    # laptop pushed (its card refs never saw it); W6 a field commit nobody pushed
+    local gs="git -c user.name=sim -c user.email=sim@sim"
+    $gs -C "$DIR/fixtures/lcd6-04/tree/root/opt/HPlayer2" commit -q --allow-empty -m "sim: a patch pushed from the bench"
+    $gs -C "$DIR/fixtures/w6/tree/root/opt/HPlayer2" commit -q --allow-empty -m "sim: a field commit never pushed"
+    git clone -q "$DIR/fixtures/lcd6-04/tree/root/opt/HPlayer2" "$DIR/laptop/HPlayer2" 2>/dev/null
+    echo "CLONE_ROOTS=$DIR/laptop" >> "$DIR/kit/postop.conf"
     cmd_reader sda 0705220000011158 3.4.1 0
     cmd_reader sdb 0706220000012484 3.4.2 0
     cmd_reader sdc - 2.1 0 Generic_STORAGE_DEVICE-0:0 Generic STORAGE_DEVICE
@@ -327,6 +334,8 @@ cmd_test() {
     check "A: W6 filed with nº 68 (asked)"               grep -q 'number: 68 (asked) → fresh name player-068' "$DIR/day/cards/W6/summary.txt"
     check "A: LCD6-04 filed with nº 4 (Enter = guess)"   grep -q 'number: 4 (asked) → fresh name player-004' "$DIR/day/cards/LCD6-04/summary.txt"
     check "A: capture files (p1/p2 zst, data, git patch, media list)" bash -c "cd '$DIR/day/cards/W6' && [ -s p1-boot.img.zst ] && [ -s p2-rootfs.img.zst ] && [ -s data-nomedia.tgz ] && [ -s git-HPlayer2.txt ] && [ -d patches-HPlayer2 ] && [ \$(grep -c media/ media-list.txt) = 2 ] && [ -s root-stat.txt ]"
+    check "A: W6's unpushed field commit listed + its patch" bash -c "cd '$DIR/day/cards/W6' && grep -q 'a field commit never pushed' git-HPlayer2.local-commits.txt && ls patches-HPlayer2 | grep -q field-commit-never-pushed && grep -q 'local commits never pushed: HPlayer2 [12] of 2' summary.txt"
+    check "A: LCD6-04's pushed commits not listed (#t-088)" bash -c "cd '$DIR/day/cards/LCD6-04' && [ ! -e git-HPlayer2.local-commits.txt ] && [ ! -e patches-HPlayer2 ] && grep -q 'local commits never pushed: none — the card.s 2 local commit(s) are all on a laptop' summary.txt"
     check "A: media listed, never copied"                bash -c "! tar -tzf '$DIR/day/cards/W6/data-nomedia.tgz' | grep -qE '\\.(mp4|mov)$' && ! find '$DIR/day/cards/W6' -name '*.mp4' | grep -q ."
     check "A: fsck ran on the real ext4 image"           grep -q 'Filesystem state: clean' "$DIR/day/cards/W6/summary.txt"
     check "A: card set read-only during the read"        grep -q "setro $DIR/dev/sdb" "$DIR/blockdev.log"
