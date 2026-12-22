@@ -146,7 +146,7 @@ xrun = no
 | Module | Description |
 |--------|-------------|
 | **network-tools** | Sync WiFi profiles from boot partition / USB to NetworkManager |
-| **hostrename** | Change hostname + update hotspot SSIDs on the fly |
+| **hostrename** | Change hostname + update hotspot SSIDs on the fly; `player-reset` puts a player back to freshly burned |
 | **linkwatch** | Sync-link watchdog: reloads the driver / restarts hostapd on a dead link |
 | **apfix** | Stale-hotspot guard: restarts `hostapd@wint` when nobody is associated (opt-in, off by default) |
 

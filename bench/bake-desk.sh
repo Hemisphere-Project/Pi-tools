@@ -174,6 +174,7 @@ chk "  …and named in run 1" grep -q 'wifi: NM scans keep the MAC (91-rastaos-s
 chk "HPlayer2 on the tag" [ "$(git -C "$R/opt/HPlayer2" rev-parse HEAD)" = "$h75" ]
 chk "HPlayer2 rollback point = the anna commit" [ "$(git -C "$R/opt/HPlayer2" rev-parse refs/rastaos/rollback)" = "$h74" ]
 chk "media = the mire alone" [ "$(ls -A "$D/media")" = 0_mire.mp4 ]
+chk "a copy of the mire on the root, for player-reset" cmp -s "$D/media/0_mire.mp4" "$R/usr/local/share/pitools/0_mire.mp4"
 chk "the mire is --mire's file" cmp -s "$T/mire.mp4" "$D/media/0_mire.mp4"
 chk "saved player settings gone" [ ! -e "$D/hplayer2-26-anna.cfg" ]
 chk "the rest of p3 kept" [ -f "$D/other.txt" -a -d "$D/usb" ]

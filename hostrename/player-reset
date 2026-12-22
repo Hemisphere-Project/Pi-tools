@@ -1,0 +1,147 @@
+#!/bin/bash
+# player-reset — put a player back to freshly burned, then reboot (pi-tools#t-091).
+#
+#   player-reset                  list what would go and what stays; changes nothing
+#   player-reset NUMBER           do it. NUMBER is the card's own fixed number (/boot/id), typed again
+#                                 as the confirmation: any other number is refused
+#   player-reset NUMBER --no-reboot   the same, in this shell, without the reboot (bench)
+#
+# What goes, in this order: the show's media, the saved player settings, the sync Wi-Fi, the name. The
+# name goes last: a card called player-NNN again is a card whose reset went through. Cut half way, it is
+# run again. See README.md for what stays.
+#
+# The work runs in its own unit (journalctl -u player-reset): it stops the player, and the player's own
+# page may be what called it. Every refusal comes before that, in the caller's shell.
+#
+# Exit 0 done (or started), 1 failed, 2 refused: nothing was changed.
+set -uo pipefail
+TAG=player-reset
+R=${PLAYER_RESET_ROOT:-}          # a test tree in place of / (bench/reset-desk.sh)
+BOOTDIR=$([ -d "$R/boot/firmware" ] && echo "$R/boot/firmware" || echo "$R/boot")
+DATA=$R/data MEDIA=$R/data/media MIRE=0_mire.mp4
+SPARE=$R/usr/local/share/pitools/$MIRE      # the image's own copy (rastaos-bake, step media)
+NM=$R/etc/NetworkManager
+STARTER=$BOOTDIR/starter.txt
+SELF=$(readlink -f "$0")
+PROFILES=${SELF%/*}/../network-tools/profiles
+shopt -s nullglob
+ASK="" REBOOT=1 RUN=0
+
+log()    { echo "[$TAG] $*"; [ -n "$R" ] || [ "$RUN" = 1 ] || logger -t "$TAG" -- "$*"; }   # the unit's output is in the journal already
+refuse() { echo "[$TAG] refused, nothing changed: $*" >&2; exit 2; }
+
+if [ -f "$R/usr/local/lib/pitools/with_rw.sh" ]; then source "$R/usr/local/lib/pitools/with_rw.sh"
+else with_rw() { ( eval "$1" ); }; fi
+
+for a in "$@"; do
+	case $a in
+		--no-reboot) REBOOT=0 ;;
+		--run) RUN=1 ;;               # the unit's own call
+		-h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-*) refuse "unknown option $a" ;;
+		*) [ -z "$ASK" ] || refuse "one number, not two"; ASK=$a ;;
+	esac
+done
+
+# ── what the card holds ─────────────────────────────────────────────
+[ -f "$STARTER" ] || refuse "no $STARTER"
+[ -d "$MEDIA" ] || refuse "no $MEDIA"
+
+name=$(sed -n 's/^[[:space:]]*hostrename@[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$STARTER" | head -1)
+# the fixed number, read as hostrename reads it; without one, the number of a player-NNN name
+ID=$(head -c 64 "$BOOTDIR/id" 2>/dev/null | tr -d '\000[:space:]')
+if [[ $ID =~ ^[0-9]{1,3}$ ]] && [ $((10#$ID)) -gt 0 ]; then ID=$(printf '%03d' $((10#$ID)))
+elif [[ $name =~ ^player-([0-9]{3})$ ]]; then ID=${BASH_REMATCH[1]}
+else refuse "this card has no number (no $BOOTDIR/id, and its name is '${name:-none}'): write its sticker's number in $BOOTDIR/id first"; fi
+
+shows=()
+while IFS= read -r -d '' f; do shows+=("$f"); done < <(find "$MEDIA" -mindepth 1 -maxdepth 1 ! -name "$MIRE" -print0 | sort -z)
+# a USB copy cut half way: HPlayer2 finishes it at the next boot (core/engine/usbsync.py), show and all
+[ -e "$DATA/media.sync" ] && shows+=("$DATA/media.sync")
+cfgs=("$DATA"/hplayer2*.cfg)
+sync_in() { local f; for f in "$1"/*-sync-AP.nmconnection "$1"/*-sync-STA.nmconnection; do echo "$f"; done; }
+mapfile -t live < <(sync_in "$BOOTDIR/wifi")
+mapfile -t stored < <(sync_in "$NM/system-connections"; sync_in "$NM/setnet-pruned")
+mapfile -t channels < <(grep -lE '^ssid=synclink-' "$BOOTDIR"/wifi/_disabled/*-sync-*.nmconnection /dev/null 2>/dev/null \
+	| while IFS= read -r f; do grep -qx 'ssid=synclink-1' "$f" || echo "$f"; done)
+
+[ -s "$MEDIA/$MIRE" ] || [ -s "$SPARE" ] || refuse "no $MIRE on this card, and the reset leaves nothing else to play: put it back in the media first"
+usb=$(sync_in "$DATA/usb/wifi")
+[ -z "$usb" ] || refuse "the USB stick holds a sync Wi-Fi profile (${usb##*/}), which the next boot would copy back: take the stick out first"
+# without its sync profile, eth0 needs its plain one back, or the card has no wired way in
+dhcp=""
+wired=0; for f in "$BOOTDIR"/wifi/eth0-*.nmconnection; do case $f in *-sync-AP.*|*-sync-STA.*) ;; *) wired=1 ;; esac; done
+if [ "$wired" = 0 ]; then
+	for f in "$BOOTDIR/wifi/_disabled/eth0-dhcp.nmconnection" "$PROFILES/eth0-dhcp.nmconnection"; do [ -s "$f" ] && { dhcp=$f; break; }; done
+	[ -n "$dhcp" ] || refuse "no eth0-dhcp profile to put back"
+fi
+
+names() { local f o=""; for f in "$@"; do o+="${o:+, }${f##*/}"; done; echo "$o"; }
+report() {
+	echo "player $ID, back to freshly burned:"
+	[ "$name" = "player-$ID" ] || echo "  goes: the name ${name:-(none)}, back to player-$ID"
+	[ ${#shows[@]} = 0 ] || echo "  goes: ${#shows[@]} media ($(du -shc -- "${shows[@]}" 2>/dev/null | tail -1 | cut -f1)): $(names "${shows[@]}")"
+	[ ${#cfgs[@]} = 0 ] || echo "  goes: the saved player settings: $(names "${cfgs[@]}")"
+	[ ${#live[@]} = 0 ] || echo "  goes: the sync network: $(names "${live[@]}")"
+	[ ${#channels[@]} = 0 ] || echo "  goes: the sync channel, back to 1"
+	echo "  stays: $MIRE, which plays alone$([ -s "$MEDIA/$MIRE" ] || echo " (put back from the image's copy)")"
+	! grep -qsE '^[[:space:]]*role[[:space:]]*[=:][[:space:]]*(master|slave|elected)' "$BOOTDIR/hplayer2.conf" \
+		|| echo "  stays: the sync role set in $BOOTDIR/hplayer2.conf: this player still syncs after the reset"
+	[ ! -s "$DATA/audiohub.conf" ] || echo "  stays: the sound settings in /data/audiohub.conf"
+	local p; for p in "$DATA"/media.parked*; do echo "  stays: ${p##*/}, set aside by hand"; done
+	[ -z "$(ls -A "$DATA/usb/" 2>/dev/null)" ] || echo "  stays: what is on the USB stick; it plays while the stick is in"
+}
+
+if [ -z "$ASK" ]; then report; exit 0; fi
+[[ $ASK =~ ^[0-9]{1,3}$ ]] && [ $((10#$ASK)) -eq $((10#$ID)) ] || refuse "this player's number is not $ASK"
+[ -n "$R" ] || [ "$(id -u)" = 0 ] || refuse "runs as root"
+
+if [ "$RUN" = 0 ] && [ "$REBOOT" = 1 ] && [ -z "$R" ]; then
+	report
+	systemd-run --quiet --collect --unit="$TAG" "$SELF" "$ID" --run \
+		|| { log "could not start: is a reset already running? (journalctl -u $TAG)"; exit 1; }
+	echo "started: the player reboots when it is done"
+	exit 0
+fi
+
+# ── the work ────────────────────────────────────────────────────────
+media() {
+	local f
+	for f in "${shows[@]}"; do rm -rf --one-file-system -- "$f" || return 1; done
+	if [ -s "$SPARE" ] && ! cmp -s "$SPARE" "$MEDIA/$MIRE"; then
+		cp "$SPARE" "$MEDIA/.$MIRE.tmp" && mv -f "$MEDIA/.$MIRE.tmp" "$MEDIA/$MIRE" || return 1
+	fi
+	[ ${#cfgs[@]} = 0 ] || rm -f -- "${cfgs[@]}" || return 1
+	sync
+}
+
+boot() {     # under with_rw: /boot and / writable
+	local f iface
+	if [ -n "$dhcp" ]; then cp "$dhcp" "$BOOTDIR/wifi/eth0-dhcp.nmconnection" || return 1; fi
+	for f in "${live[@]}"; do      # its access point would come up at boot until setnet takes it down
+		case $f in *-sync-AP.*) iface=${f##*/}; iface=${iface%%-*}; [ -n "$R" ] || systemctl disable "hostapd@$iface" 2>/dev/null ;; esac
+	done
+	[ $((${#live[@]} + ${#stored[@]})) = 0 ] || rm -f -- "${live[@]}" "${stored[@]}" || return 1
+	[ ${#channels[@]} = 0 ] || sed -i -E 's/^ssid=synclink-.*/ssid=synclink-1/' "${channels[@]}" || return 1
+	sync
+	# one name line, the first active one; `[ \t]`, not a POSIX class: the card's mawk has none (pi-tools#t-063)
+	awk -v want="hostrename@player-$ID" '/^[ \t]*hostrename@/ { if (!n++) print want; next } { print } END { if (!n) print want }' \
+		"$STARTER" > "$STARTER.tmp" && [ -s "$STARTER.tmp" ] || return 1
+	if cmp -s "$STARTER.tmp" "$STARTER"; then rm -f "$STARTER.tmp"; else sync && mv -f "$STARTER.tmp" "$STARTER" && sync; fi
+}
+
+report | while IFS= read -r l; do log "$l"; done
+units=""
+if [ -z "$R" ]; then     # a running player writes its settings back
+	units=$(systemctl list-units 'hplayer2@*' --state=active,activating --plain --no-legend | awk '{print $1}')
+	[ -z "$units" ] || systemctl stop $units
+fi
+if media && with_rw boot; then
+	log "done: player-$ID$([ "$REBOOT" = 1 ] && echo ', rebooting')"
+	if [ "$REBOOT" = 1 ]; then [ -n "$R" ] || systemctl reboot
+	elif [ -n "$units" ]; then systemctl start --no-block $units; fi
+	exit 0
+fi
+log "FAILED half way: run it again (the player is started again meanwhile)"
+[ -z "$units" ] || systemctl start --no-block $units
+exit 1
