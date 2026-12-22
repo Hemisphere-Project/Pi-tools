@@ -373,6 +373,7 @@ cmd_test() {
     check "D: the third waited for a burn token"         bash -c "grep -l 'WAIT-BURN all 2 burn slots busy' '$(R)'/slot1.log '$(R)'/slot2.log '$(R)'/slot6.log >/dev/null"
     check "D: ledger verified+p4 + names (69, 70, 71)"   bash -c "for x in W3,69,player-069 W4,70,player-070 W5,71,player-071; do grep -q \",\$x,.*,verified+p4 \${x##*,},\" '$DIR/day/ledger.csv' || exit 1; done"
     check "D: the card's starter stamped hostrename@player-069" bash -c "grep -qx 'hostrename@player-069' \"\$(cat '$DIR/tree/sdb1')/starter.txt\""
+    check "D: its fixed number in /boot/id: 069 (#t-090)" bash -c "grep -qx 069 \"\$(cat '$DIR/tree/sdb1')/id\""
     check "D: event 'slot 1: player-069 DONE — unplug'"  grep -q 'slot 1: player-069 DONE — unplug' "$(R)/sdhub-events.log"
     check "D: burn-batch.csv logged in DAY"              bash -c "[ \$(grep -c identical '$DIR/day/burn-batch.csv') -ge 3 ]"
     check "D: card set back read-write before the burn"  grep -q "setrw $DIR/dev/sdb" "$DIR/blockdev.log"

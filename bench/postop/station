@@ -150,7 +150,7 @@ ask_number() {   # sets NUM (no padding) / NUM_SRC; asks in the tab when the nam
     [ -n "$NUM" ] && { echo "$NUM" >> "$RUN/numbers.txt"; NEWNAME=player-$(printf %03d "$NUM"); } || NEWNAME=player-000
     set_state READING "→ $NEWNAME"
 }
-stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@$NEWNAME on p1
+stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@$NEWNAME on p1, its number in /boot/id
     local d D P mp=$RUN/mnt-$SERIAL/boot
     [ "$NEWNAME" = player-000 ] && { NAME_RES=generic; return 0; }
     udevadm settle; sleep 1
@@ -161,7 +161,12 @@ stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@
     if grep -q '^hostrename@player-000' "$mp/starter.txt"; then
         sed -i "s/^hostrename@player-000/hostrename@$NEWNAME/" "$mp/starter.txt"
     fi
-    grep -q "^hostrename@$NEWNAME" "$mp/starter.txt" && NAME_RES=$NEWNAME || NAME_RES=NAME-NOT-SET
+    if grep -q "^hostrename@$NEWNAME" "$mp/starter.txt"; then
+        NAME_RES=$NEWNAME
+        # the card's fixed number, apart from the name it can be given later (pi-tools#t-090)
+        echo "${NEWNAME#player-}" > "$mp/id"; sync
+        [ "$(cat "$mp/id" 2>/dev/null)" = "${NEWNAME#player-}" ] || NAME_RES=ID-NOT-SET
+    else NAME_RES=NAME-NOT-SET; fi
     sync; umount "$mp"
     [ "$NAME_RES" = "$NEWNAME" ]
 }

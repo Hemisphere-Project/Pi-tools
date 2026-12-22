@@ -93,7 +93,7 @@
 #            root's authorized_keys keeps only the fingerprints in image/authorized-keys.keep (--keys FILE):
 #            the bench card also holds the loop's passphrase-less rig key. Refuses if no kept key remains.
 #            Empties /data/var/tailscale, /data/var/log (bench-01's journal-export, blackbox.log) and the
-#            root's /var/log/journal, removes root's .bash_history.
+#            root's /var/log/journal, removes root's .bash_history, and /boot/id (the bench card's fixed number).
 #
 # Row 14's order: bake (live) → capture (dd) → --only seal on the image → burn-batch --flightbox IMAGE.
 # The capture and the seal are one verb: image/rastaos-capture pull (the card) · build (the sealed image).
@@ -577,6 +577,10 @@ step_seal() {
     find "$d" -mindepth 1 -delete && did "seal: ${d#"${ROOT%/}"} emptied"
   done
   f=$(r /root/.bash_history); [ -e "$f" ] && { rm -f "$f"; did "seal: root's .bash_history removed"; }
+  # the bench card's own number: left in, every card burned from the image would carry it (pi-tools#t-090)
+  for f in "$BOOT/id" "$BOOT/id.tmp"; do
+    [ -e "$f" ] && { rm -f "$f"; did "seal: /boot/${f##*/} removed (a card's fixed number: the burn station writes it)"; }
+  done
   return 0
 }
 

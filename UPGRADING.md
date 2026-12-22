@@ -99,6 +99,7 @@ was in the repo before:
 |---|---|
 | **setnet** additive-only (`b02cb89`) | `git pull` — live on next run; run `setnet` to apply now |
 | **hostrename** boot-dir (`89cef86`) | `git pull` — live on next `hostrename` call |
+| **hostrename** fixed number `/boot/id` (pi-tools#t-090) | `git pull` — a card named `player-NNN` writes its number at the next boot; `systemctl restart webconf` to show it |
 | **extendfs** identity-reset (`775ea56`) | `git pull` + `daemon-reload` — runs at next boot (oneshot) |
 | **webconf** Bookworm fix (`89cef86`) | `git pull` + `systemctl restart webconf` |
 | **audiohub** stop-safety (`2043626`) | `git pull` + `daemon-reload` + `audiohub apply` |

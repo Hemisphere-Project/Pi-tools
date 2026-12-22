@@ -243,6 +243,7 @@ for u in $(grep -oE 'systemctl (enable|restart|start) [A-Za-z0-9@{}._-]+' "$HERE
   hit=0; for g in $SU; do case $u in $g) hit=1 ;; esac; done
   chk "setnet starts $u — SETNET_UNITS covers it" [ "$hit" = 1 ]
 done
+echo 073 > "$B/id"   # the bench card was numbered: the image must not be (pi-tools#t-090)
 echo "seal"; "${SEAL[@]}" --keys "$T/keys.keep" > "$T/seal1.log" 2>&1; rcs=$?; sed 's/^/    /' "$T/seal1.log"
 chk "seal exits 0" [ "$rcs" = 0 ]
 chk "extendfs marker gone" [ ! -e "$D/var/drive-id" ]
@@ -256,6 +257,7 @@ chk "p3 logs emptied" [ -z "$(ls -A "$D/var/log")" ]
 chk "the rest of p3's var kept" [ -f "$D/var/fake-clock" ]
 chk "root journal emptied" [ -z "$(ls -A "$R/var/log/journal")" ]
 chk "root's bash history gone" [ ! -e "$R/root/.bash_history" ]
+chk "no fixed number left on the image (/boot/id)" [ ! -e "$B/id" ]
 chk "the media untouched by seal" [ "$(ls -A "$D/media")" = 0_mire.mp4 ]
 "${SEAL[@]}" --keys "$T/keys.keep" > "$T/seal2.log" 2>&1
 chk "seal run 2 exits 0, 0 changes" sh -c "[ $? = 0 ] && grep -q 'done — 0 change(s)' '$T/seal2.log'"

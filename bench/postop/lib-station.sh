@@ -2,8 +2,8 @@
 # a numbered slot). Sourced by sdhub; NOT by station: station keeps running exactly as it was.
 # shellcheck shell=bash
 #
-# Cut from ~/postop/kit/station on 2026-12-17, re-synced with it 2026-12-18 (#t-087's rollback rule;
-# sha256 below). sdhub warns at start when station changed since the cut, so a fix made in station
+# Cut from ~/postop/kit/station on 2026-12-17, re-synced with it 2026-12-18 (#t-087's rollback
+# rule) and 2026-12-22 (#t-090's fixed number, /boot/id; sha256 below). sdhub warns at start when station changed since the cut, so a fix made in station
 # is not silently missing here.
 #
 # What differs from station, and only this:
@@ -24,7 +24,7 @@
 # The caller provides: KIT DAY RUN INVOKER IMG BURN CAP KEEP (ROLLBACK_SET ROLLBACK_HEADS, may be empty) STORE MEDIA_RE CONF LEDGER LEDGER_HEAD
 #   SLOT ID TAB SERIAL T0 READ_S, and the functions set_state, ask_post, ask_wait, dev_now,
 #   card_still_in.
-LIB_STATION_CUT=82f6d11fdf52c1a79ede8b2d0990e2fc6b327b27be4767b9ff7a207d100c634b
+LIB_STATION_CUT=2a78fae081a8360d9d6f3cbb5d2273a89f096e549eb3e3bf422c2e2fdfaabb4f
 MAX_SECTORS=$(( 256 * 1024 * 1024 * 2 ))      # 256 GiB in 512-B sectors: anything bigger is not a card
 
 # ── hardware access (real) ───────────────────────────────────────────────────────────────────
@@ -211,7 +211,7 @@ settle_number() {  # after the capture: the number final (asked when not sure) -
     set_state FILING "→ $NEWNAME"
 }
 
-stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@$NEWNAME on p1   (station + hw_*)
+stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@$NEWNAME on p1, its number in /boot/id   (station + hw_*)
     local d D P mp=$RUN/mnt-$ID/boot
     [ "$NEWNAME" = player-000 ] && { NAME_RES=generic; return 0; }
     hw_settle; sleep 1
@@ -223,7 +223,12 @@ stamp_name() {   # after the verified burn: hostrename@player-000 -> hostrename@
     if grep -q '^hostrename@player-000' "$mp/starter.txt"; then
         sed -i "s/^hostrename@player-000/hostrename@$NEWNAME/" "$mp/starter.txt"
     fi
-    grep -q "^hostrename@$NEWNAME" "$mp/starter.txt" && NAME_RES=$NEWNAME || NAME_RES=NAME-NOT-SET
+    if grep -q "^hostrename@$NEWNAME" "$mp/starter.txt"; then
+        NAME_RES=$NEWNAME
+        # the card's fixed number, apart from the name it can be given later (pi-tools#t-090)
+        echo "${NEWNAME#player-}" > "$mp/id"; sync
+        [ "$(cat "$mp/id" 2>/dev/null)" = "${NEWNAME#player-}" ] || NAME_RES=ID-NOT-SET
+    else NAME_RES=NAME-NOT-SET; fi
     sync; hw_umount "$mp"
     [ "$NAME_RES" = "$NEWNAME" ]
 }

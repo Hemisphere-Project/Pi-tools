@@ -20,6 +20,44 @@ if ! echo "$name" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$'; th
 	exit 1
 fi
 
+# The card's fixed number: $BOOTDIR/id, three digits (pi-tools#t-090). The name is edited at will, the
+# number is the sticker's: it goes at the end of the hostname and of the hotspot's name, unless the name
+# already ends with it (player-012 stays, Lacroix3 becomes Lacroix3-012). The burn station writes it. A
+# card burned before that, still named player-NNN in starter.txt, writes its own here, once: from the
+# starter's line, never from a name typed by hand. player-000 is the image's name, not a number.
+IDFILE=$BOOTDIR/id
+ID=""
+raw=$(head -c 64 "$IDFILE" 2>/dev/null | tr -d '\000[:space:]')
+if [ -n "$raw" ]; then
+	if [[ $raw =~ ^[0-9]{1,3}$ ]] && [ $((10#$raw)) -gt 0 ]; then
+		ID=$(printf '%03d' $((10#$raw)))
+	else
+		log "WARN: $IDFILE holds no number from 1 to 999: ignored, left as it is"
+	fi
+else	# absent, or emptied by a power cut
+	durable=$(sed -n 's/^[[:space:]]*hostrename@[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$BOOTDIR/starter.txt" 2>/dev/null | head -1)
+	if [[ $durable =~ ^player-([0-9]{3})$ ]] && [ "${BASH_REMATCH[1]}" != 000 ]; then
+		n=${BASH_REMATCH[1]}
+		if with_rw "echo '$n' > '$IDFILE.tmp' && sync && mv -f '$IDFILE.tmp' '$IDFILE' && sync"; then
+			ID=$n
+			log "fixed number $ID written to $IDFILE (from $durable)"
+		else
+			log "WARN: could not write $IDFILE"
+		fi
+	fi
+fi
+
+# numbered NAME MAX: NAME with the number at its end, the name cut (never the number) to fit MAX
+numbered() {
+	local base=$1
+	if [ -z "$ID" ] || [[ $base == *"$ID" ]]; then echo "$base"; return; fi
+	base=${base:0:$(($2 - ${#ID} - 1))}
+	while [[ $base == *- ]]; do base=${base%-}; done
+	echo "$base-$ID"
+}
+ssid=$(numbered "$name" 32)	# an SSID holds 32 bytes, a hostname 63
+name=$(numbered "$name" 63)
+
 log "Setting name: $name"
 
 current=$(cat /etc/hostname)
@@ -33,7 +71,7 @@ systemctl restart systemd-hostnamed
 sed -i -E 's/^127.0.1.1.*/127.0.1.1\t$name/' /etc/hosts
 for file in $BOOTDIR/wifi/*-hotspot.nmconnection $BOOTDIR/wifi/_disabled/*-hotspot.nmconnection; do
 	if [ -f \"\$file\" ]; then
-		sed -i -E 's/^ssid=.*/ssid=$name/' \"\$file\"
+		sed -i -E 's/^ssid=.*/ssid=$ssid/' \"\$file\"
 		echo \"updated \$(basename \"\$file\") name\"
 	fi
 done

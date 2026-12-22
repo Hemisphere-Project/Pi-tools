@@ -4,7 +4,7 @@
 # 1. checks the image named in postop.conf (IMG) against IMG_SHA, when IMG_SHA is set for it
 # 2. lists the readers; burns the one card in them with burn-batch -y --flightbox (fsck of the image
 #    first, cmp of the card after, p4 laid out)
-# 3. names the card: hostrename@player-000 -> hostrename@NAME in p1's starter.txt
+# 3. names the card: hostrename@player-000 -> hostrename@NAME in p1's starter.txt, its number in p1's id
 # Then: put the card in a player, boot it, and tell Claude it is up.
 set -u
 KIT=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +39,10 @@ BURNBATCH_LOG=$DAY/burn-batch.csv bash "$BURN" -y --flightbox "$IMG" "$serial" |
 udevadm settle; sleep 1; blockdev --rereadpt "$D" 2>/dev/null; udevadm settle
 mp=$(mktemp -d); mount -t vfat "${P}1" "$mp" || die "cannot mount ${P}1 to name the card"
 sed -i "s/^hostrename@player-000/hostrename@$NAME/" "$mp/starter.txt"
-grep -q "^hostrename@$NAME" "$mp/starter.txt" && echo "${G}named $NAME${N}" || echo "${R}NAME NOT SET${N}"
+if grep -q "^hostrename@$NAME" "$mp/starter.txt"; then
+    echo "${G}named $NAME${N}"
+    [ "$NAME" = player-000 ] || { echo "${NAME#player-}" > "$mp/id"; echo "${G}fixed number $(cat "$mp/id")${N} (/boot/id)"; }
+else echo "${R}NAME NOT SET${N}"; fi
 head -c 300 "$mp/VERSION"; echo
 sync; umount "$mp"; rmdir "$mp"
 echo; echo "${B}done${N} — put the card in a player, boot it, and tell Claude « $NAME booted »."
